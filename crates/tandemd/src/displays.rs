@@ -19,7 +19,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tandem_core::{BuiltinMode, DisplayKey, Machine};
 use tandem_input::displays::{BuiltinState, DisplayControl, DisplayPower, SystemDisplay};
+use tandem_input::rescue::cursor::CursorMover;
 use tandem_input::rescue::{WindowMover, WindowRescue};
+
+use crate::secure::rescue::HiddenSink;
 
 /// How long a monitor's input can be unknown (the other agent left, the owner changes) before its
 /// display is turned back on: shorter would turn it on and off during a normal owner handover.
@@ -127,6 +130,25 @@ pub struct DisplayGuard {
     /// Moves the windows off a screen nobody sees where the display cannot be turned off
     /// (Windows, T-360).
     rescue: Option<WindowRescue>,
+    /// Takes the local cursor off a screen nobody sees (T-370).
+    cursor: Option<Arc<dyn CursorMover>>,
+    /// The helper that rescues the windows this agent may not move (T-370).
+    helper: Option<Arc<dyn HiddenSink>>,
+}
+
+/// The helper's rescue of this system (T-370): on Windows, the input helper's hidden-screens
+/// pipe; none elsewhere.
+pub fn system_hidden_sink() -> Option<Arc<dyn HiddenSink>> {
+    #[cfg(windows)]
+    {
+        Some(Arc::new(crate::secure::rescue::HelperHidden::new(
+            Box::new(crate::secure::windows::HiddenPipe::new()),
+        )))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
@@ -140,6 +162,8 @@ impl DisplayGuard {
             file,
             inner: Mutex::new(Inner::default()),
             rescue: None,
+            cursor: None,
+            helper: None,
         }
     }
 
@@ -148,6 +172,44 @@ impl DisplayGuard {
     pub fn with_rescue(mut self, mover: Option<Arc<dyn WindowMover>>) -> Self {
         self.rescue = mover.map(WindowRescue::new);
         self
+    }
+
+    /// With the cursor rescue of this system, if it has one (T-370).
+    #[must_use]
+    pub fn with_cursor(mut self, cursor: Option<Arc<dyn CursorMover>>) -> Self {
+        self.cursor = cursor;
+        self
+    }
+
+    /// With the helper's rescue, if this system has one (T-370): while it takes the hidden
+    /// screens, it rescues the new windows and this agent only takes back the ones it moved.
+    #[must_use]
+    pub fn with_helper(mut self, helper: Option<Arc<dyn HiddenSink>>) -> Self {
+        self.helper = helper;
+        self
+    }
+
+    /// There is a window rescue: worth listening to window events.
+    pub fn rescues(&self) -> bool {
+        self.rescue.is_some()
+    }
+
+    /// The rescue has nothing hidden and nothing moved: a window event has nothing to do
+    /// (the 1 s turn notices a screen that becomes hidden).
+    pub fn rescue_idle(&self) -> bool {
+        self.rescue.as_ref().is_none_or(WindowRescue::idle)
+    }
+
+    /// The cursor leaves a hidden screen of the last rescue turn, unless the input focus is on
+    /// the other machine (`focus_here` false). Returns where it went.
+    ///
+    /// The screens are those of the last rescue turn: after a change of the screens they can be
+    /// up to one turn (1 s) old, which only delays the check.
+    pub fn keep_cursor(&self, focus_here: bool) -> Option<(i32, i32)> {
+        let (Some(r), Some(c)) = (&self.rescue, &self.cursor) else {
+            return None;
+        };
+        tandem_input::rescue::cursor::keep_cursor(c.as_ref(), &r.screens_seen(), focus_here)
     }
 
     /// Moves the windows off the screens of the monitors in `hidden` (those that show the other
@@ -170,7 +232,11 @@ impl DisplayGuard {
             });
             inner.hidden_at.keys().copied().collect::<BTreeSet<_>>()
         };
-        r.reconcile(&effective);
+        let delegated = self
+            .helper
+            .as_ref()
+            .is_some_and(|h| h.set_hidden(&effective, now));
+        r.reconcile_with(&effective, now, !delegated);
     }
 
     pub fn control(&self) -> DisplayControl {
@@ -781,6 +847,48 @@ mod tests {
             &none,
             t,
         );
+    }
+
+    #[test]
+    fn the_guard_takes_the_cursor_off_a_hidden_screen_only_with_the_focus_here() {
+        use tandem_input::geometry::Rect;
+        use tandem_input::rescue::cursor::{CursorMover, FakeCursor};
+        use tandem_input::rescue::{FakeWindowMover, RescueScreen, WindowMover};
+        let key = DisplayKey {
+            vendor: 9,
+            product: 9,
+            serial: 9,
+        };
+        let fake = Arc::new(FakeWindowMover::new(
+            vec![
+                RescueScreen {
+                    rect: Rect::new(-2560, 0, 2560, 1440),
+                    work: Rect::new(-2560, 0, 2560, 1400),
+                    key: None,
+                    primary: false,
+                },
+                RescueScreen {
+                    rect: Rect::new(0, 0, 3440, 1440),
+                    work: Rect::new(0, 0, 3440, 1400),
+                    key: Some(key),
+                    primary: true,
+                },
+            ],
+            vec![],
+        ));
+        let cursor = Arc::new(FakeCursor::at(1200, 300));
+        let mover: Arc<dyn WindowMover> = fake;
+        let c: Arc<dyn CursorMover> = cursor.clone();
+        let g = DisplayGuard::new(Arc::new(FakeDisplayPower::unavailable("x")), None)
+            .with_rescue(Some(mover))
+            .with_cursor(Some(c));
+        // Nothing hidden yet: it stays.
+        assert_eq!(g.keep_cursor(true), None);
+        g.rescue_windows(&BTreeSet::from([key]), &BTreeSet::new(), Instant::now());
+        // The engine has the focus on the other machine: the cursor here is its.
+        assert_eq!(g.keep_cursor(false), None);
+        assert!(cursor.moves().is_empty());
+        assert_eq!(g.keep_cursor(true), Some((-1, 300)));
     }
 
     fn mac() -> Arc<FakeDisplayPower> {

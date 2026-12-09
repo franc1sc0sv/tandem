@@ -50,6 +50,30 @@ fn name_of(desk: &Desk) -> io::Result<String> {
     Ok(String::from_utf16_lossy(&buf[..len]))
 }
 
+/// The user's `Default` desktop, attached to the calling thread for good (T-370): the window
+/// placement works only there, never on the secure desktop. The thread must not have windows
+/// or hooks yet.
+pub fn attach_default() -> io::Result<()> {
+    use windows::Win32::System::StationsAndDesktops::OpenDesktopW;
+    use windows::core::w;
+    // SAFETY: a static null-terminated name; the returned handle is owned by `Desk`.
+    let desk = unsafe {
+        OpenDesktopW(
+            w!("Default"),
+            DESKTOP_CONTROL_FLAGS(0),
+            false,
+            GENERIC_ALL.0,
+        )
+    }
+    .map(Desk)
+    .map_err(win_err)?;
+    // SAFETY: `desk` is a live desktop handle and the thread is fresh.
+    unsafe { SetThreadDesktop(desk.0) }.map_err(win_err)?;
+    // The thread stays on it until it ends: the handle must outlive it.
+    std::mem::forget(desk);
+    Ok(())
+}
+
 /// The input desktop of `winsta0`, attached to the calling thread.
 #[derive(Default)]
 pub struct WinDesktops {
