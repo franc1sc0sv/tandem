@@ -69,6 +69,7 @@ fn layout() -> Layout {
         b: pc,
         a_side: Side::Right,
         align: None,
+        order: Vec::new(),
     };
     Layout::compute(&arr, LayoutOptions { corner_margin: 0.0 }).unwrap()
 }
