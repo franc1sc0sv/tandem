@@ -311,6 +311,7 @@ fn event_matters(event: u32, h: HWND, object: i32, child: i32, sizing: &mut bool
 
 /// The `WINEVENTPROC`: out of context, it runs on the thread that set the hook, inside its
 /// `GetMessageW`.
+// SAFETY: only Windows calls it, with the `WINEVENTPROC` arguments; it reads no pointers.
 unsafe extern "system" fn on_event(
     _hook: ::windows::Win32::UI::Accessibility::HWINEVENTHOOK,
     event: u32,
