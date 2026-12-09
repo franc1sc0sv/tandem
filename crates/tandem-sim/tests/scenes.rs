@@ -89,18 +89,16 @@ async fn work_with_the_other_off_powers_it_on_first() {
     assert_eq!(
         steps(&run),
         [
+            // "Work" turns both on and leaves the arrangement as the user has it (T-369).
             Step::PowerOn {
                 machine: Machine::B
             },
-            Step::Arrange {
-                layout: Some(Arrangement::default())
-            },
-            Step::Geometry,
         ]
     );
     assert_eq!(d.world.power_of(Machine::B), Power::On);
-    assert_eq!(d.mac.desk().arrangement, Some(Arrangement::default()));
-    assert_eq!(d.scene_screens().geometry_of(Machine::A), 1);
+    // The arrangement is the one there was: never declared, so still undeclared.
+    assert_eq!(d.mac.desk().arrangement, None);
+    assert_eq!(d.scene_screens().geometry_of(Machine::A), 0);
     assert_eq!(d.mac.state().scene.as_deref(), Some("work"));
     let pc = d.pc_agrees().await.unwrap();
     assert_eq!(pc.scene.as_deref(), Some("work"));
@@ -155,6 +153,7 @@ async fn a_monitor_fails_and_the_whole_scene_rolls_back() {
     let up = Arrangement {
         a_side: Side::Up,
         align: Align::End,
+        ..Default::default()
     };
     add(
         &d,
@@ -162,7 +161,7 @@ async fn a_monitor_fails_and_the_whole_scene_rolls_back() {
         Scene {
             icon: "play".into(),
             monitors: vec![("34".into(), Machine::B), ("27".into(), Machine::B)],
-            layout: Some(up),
+            layout: Some(up.clone()),
             ..Scene::new("", "Game")
         },
     );
@@ -221,6 +220,7 @@ async fn geometry_fails_and_monitors_and_arrangement_roll_back() {
     let left_start = Arrangement {
         a_side: Side::Left,
         align: Align::Start,
+        ..Default::default()
     };
     add(
         &d,

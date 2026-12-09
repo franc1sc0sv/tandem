@@ -37,7 +37,7 @@ pub use link::{
 };
 pub use model::{
     Align, Arrangement, Config, DEFAULT_COLORS, Desk, Machine, MachineInfo, Machines, Os, PALETTE,
-    Scale, ScreenSpec, Side, default_color,
+    Scale, ScreenRef, ScreenSpec, Side, default_color,
 };
 pub use monitor::{
     CableEnd, DisplayKey, Inputs, MonitorCable, MonitorInput, is_engine_screen, learn_screens,

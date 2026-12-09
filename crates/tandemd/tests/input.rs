@@ -704,6 +704,7 @@ async fn an_arrangement_edited_on_one_machine_reaches_the_other_by_desk() {
     desk.arrangement = Some(tandem_core::Arrangement {
         a_side: Side::Right,
         align: tandem_core::Align::Center,
+        ..Default::default()
     });
     pc.agent.set_desk(desk.clone()).unwrap();
     let mut mac_desk = mac.agent.subscribe_desk();

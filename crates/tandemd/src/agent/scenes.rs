@@ -145,7 +145,7 @@ impl SceneSteps for AgentScene {
             Step::Arrange { layout } => {
                 let r = self
                     .agent
-                    .edit_desk(DeskPatch::Arrangement(*layout))
+                    .edit_desk(DeskPatch::Arrangement(layout.clone()))
                     .map(|_| ());
                 Box::pin(async move { r })
             }

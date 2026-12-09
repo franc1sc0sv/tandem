@@ -40,10 +40,25 @@ export interface SceneJson {
   name: string;
   icon?: string;
   monitors: [string, Machine][];
-  layout?: { a_side: Side; align: Align } | null;
+  layout?: ArrangementJson | null;
   require_on?: Machine | null;
+  /** Both machines on without touching the arrangement (the default "Work", T-369). */
+  both_on?: boolean;
   /** Global shortcut, with `KeyboardEvent.code` names, all keys at once. */
   shortcut: string[];
+}
+
+/** A screen of the custom order (`tandem_core::ScreenRef`). */
+export interface ScreenRefJson {
+  machine: Machine;
+  id: string;
+}
+
+/** `tandem_core::Arrangement`: the preset and, if the user dragged the screens, their order (T-369). */
+export interface ArrangementJson {
+  a_side: Side;
+  align: Align;
+  order?: ScreenRefJson[];
 }
 
 /** The shared desk: the screen arrangement for keyboard and mouse. */
@@ -53,7 +68,7 @@ export interface Desk {
   screens: ScreenSpec[];
   /** Which side of `b` `a` is on and with what alignment (D18); `null` if undeclared: `a` to the
    * left of `b` and the whole edge crosses (T-099). */
-  arrangement: { a_side: Side; align: Align } | null;
+  arrangement: ArrangementJson | null;
   /** Desk name (`desk_name`, T-159); without it the UI uses "My desk". */
   desk_name?: string | null;
   /** Each compatible monitor's cabling (`[[cables]]`, T-111). */
@@ -360,7 +375,7 @@ export type Action =
   /** "Lock here" (T-129): locks (`on`) or releases the cursor on this machine. */
   | { kind: "lock_here"; on: boolean }
   /** Save the arrangement in the shared desk (`EditDesk { Arrangement }`, T-099). */
-  | { kind: "set_arrangement"; a_side: Side; align: Align }
+  | { kind: "set_arrangement"; a_side: Side; align: Align; order: ScreenRefJson[] }
   /** The desk name (`EditDesk { Name }`); empty goes back to "My desk". */
   | { kind: "set_desk_name"; name: string }
   /** The MAC with which this machine wakes the other (T-159); `null` deletes it. */

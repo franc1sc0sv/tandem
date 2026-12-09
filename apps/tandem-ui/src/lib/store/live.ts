@@ -10,7 +10,7 @@ import type { Bridge } from "../bridge";
 import type { CrossSample } from "../crossing";
 import { nextLive, summaryOf } from "../machine";
 import { machineColor, machineName, other } from "../machines";
-import type { Action, ActionResult, AdminView, Bindings, BuiltinMode, Caps, Desk, DragStatus, Link, Machine, MachineCaps, MonitorInput, Side, Permission, ResourceSample, SceneJson, SetupView, ShortcutsView, Snapshot, TxnView } from "../model";
+import type { Action, ActionResult, AdminView, Bindings, BuiltinMode, Caps, Desk, DragStatus, Link, Machine, MachineCaps, MonitorInput, Side, Permission, ResourceSample, SceneJson, ScreenRefJson, SetupView, ShortcutsView, Snapshot, TxnView } from "../model";
 import { devicesOfHub } from "../wizard";
 import { gbpsOf, linkSummary, measuredText, networkFromWire, primaryOf } from "../network";
 import { deskScreens, monitorsUi, shortMonitor, standOf } from "../monitors";
@@ -274,8 +274,17 @@ export function layoutFromDesk(snap: Extract<Snapshot, { kind: "connected" }>): 
     });
   }
   const arr = snap.desk.arrangement;
-  const arrangement: Arrangement = arr ? { aSide: arr.a_side, align: arr.align } : DEFAULT_ARRANGEMENT;
+  const order = (arr?.order ?? []).map((r) => `${r.machine}:${r.id}`);
+  const arrangement: Arrangement = arr ? { aSide: arr.a_side, align: arr.align, ...(order.length > 0 ? { order } : {}) } : DEFAULT_ARRANGEMENT;
   return { screens, arrangement };
+}
+
+/** The custom order as the desk stores it: `a:<id>` → `{ machine: "a", id }` (T-369). */
+export function orderJson(order: string[] | undefined): ScreenRefJson[] {
+  return (order ?? []).flatMap((u) => {
+    const machine = u.startsWith("a:") ? "a" : u.startsWith("b:") ? "b" : null;
+    return machine ? [{ machine, id: u.slice(2) }] : [];
+  });
 }
 
 /** The trouble state of an error when talking to the agent. */
@@ -581,7 +590,7 @@ export class LiveSource implements Source {
   }
 
   async setArrangement(a: Arrangement): Promise<ActResult> {
-    const r = result(await this.bridge.act({ kind: "set_arrangement", a_side: a.aSide, align: a.align }));
+    const r = result(await this.bridge.act({ kind: "set_arrangement", a_side: a.aSide, align: a.align, order: orderJson(a.order) }));
     return r.ok ? { ok: true, text: "Arrangement saved" } : r;
   }
 

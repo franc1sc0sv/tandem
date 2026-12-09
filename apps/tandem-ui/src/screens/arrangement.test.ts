@@ -241,7 +241,82 @@ describe("with the real agent", () => {
     await userEvent.click(slot("Top"));
     await userEvent.click(screen.getByRole("button", { name: /Save/ }));
     // From b the MacBook is above: it is saved as A's side.
-    expect(act).toHaveBeenCalledWith({ kind: "set_arrangement", a_side: "up", align: "start" });
+    expect(act).toHaveBeenCalledWith({ kind: "set_arrangement", a_side: "up", align: "start", order: [] });
+  });
+
+  /** A bridge over `snap` that records the actions. */
+  function recording(snap: () => Snapshot) {
+    const act = vi.fn(async (_a: Action) => ({ kind: "done" as const }));
+    const b: Bridge = new Proxy({} as Bridge, {
+      get: (_t, k) => ({ snapshot: async () => snap(), onSnapshot: async () => {}, act })[k as string] ?? (() => new Promise(() => {})),
+    });
+    return { act, b };
+  }
+
+  /** The desk with the custom order the user saved: the Mac between the PC's two screens (T-369). */
+  const customDesk = (): Snapshot => {
+    const snap = twoScreens();
+    if (snap.kind !== "connected") throw new Error("snapshot");
+    return {
+      ...snap,
+      desk: {
+        ...snap.desk,
+        arrangement: {
+          a_side: "right",
+          align: "start",
+          order: [
+            { machine: "b", id: "Odyssey" },
+            { machine: "a", id: "Built-in" },
+            { machine: "b", id: "Side" },
+          ],
+        },
+      },
+    };
+  };
+
+  it("moving a screen in the canvas saves the custom order (T-369)", async () => {
+    const { act, b } = recording(twoScreens);
+    await open(new LiveSource(b));
+    // The preset puts the MacBook after the PC's two screens; it goes between them.
+    screen.getByRole("button", { name: /Built-in/ }).focus();
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(await screen.findByText(/Custom order: it stays/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /Save/ }));
+    expect(act).toHaveBeenCalledWith({
+      kind: "set_arrangement",
+      a_side: "right",
+      align: "start",
+      order: [
+        { machine: "b", id: "Odyssey" },
+        { machine: "a", id: "Built-in" },
+        { machine: "b", id: "Side" },
+      ],
+    });
+  });
+
+  it("the saved order comes back on reload, drawn as saved", async () => {
+    const snap = customDesk();
+    if (snap.kind !== "connected") throw new Error("snapshot");
+    expect(layoutFromDesk(snap).arrangement).toEqual({ aSide: "right", align: "start", order: ["b:Odyssey", "a:Built-in", "b:Side"] });
+    const { b } = recording(customDesk);
+    await open(new LiveSource(b));
+    expect(screen.getByText(/Custom order: it stays/)).toBeInTheDocument();
+    const left = (name: RegExp) => parseFloat(screen.getByRole("button", { name }).style.left);
+    expect(left(/Odyssey/)).toBeLessThan(left(/Built-in/));
+    expect(left(/Built-in/)).toBeLessThan(left(/Side/));
+    // No preset slot is shown as chosen: the order rules.
+    expect(within(pad()).queryByRole("radio", { checked: true })).toBeNull();
+  });
+
+  it("the alignment keeps the custom order; only a clicked preset replaces it", async () => {
+    const { act, b } = recording(customDesk);
+    await open(new LiveSource(b));
+    await userEvent.click(alignTo("Center"));
+    await userEvent.click(screen.getByRole("button", { name: /Save/ }));
+    expect(act).toHaveBeenLastCalledWith(expect.objectContaining({ align: "center", order: [{ machine: "b", id: "Odyssey" }, { machine: "a", id: "Built-in" }, { machine: "b", id: "Side" }] }));
+    await userEvent.click(slot("Top"));
+    await userEvent.click(screen.getByRole("button", { name: /Save/ }));
+    expect(act).toHaveBeenLastCalledWith(expect.objectContaining({ order: [] }));
   });
 
   it("on saving, the canvas does not go back to the old arrangement while the new one arrives", async () => {
@@ -281,7 +356,7 @@ describe("with the real agent", () => {
     await open(new LiveSource(bridge(act)));
     await userEvent.click(slot("Bottom"));
     await userEvent.click(screen.getByRole("button", { name: /Save/ }));
-    expect(act).toHaveBeenCalledWith({ kind: "set_arrangement", a_side: "down", align: "start" });
+    expect(act).toHaveBeenCalledWith({ kind: "set_arrangement", a_side: "down", align: "start", order: [] });
     expect(await screen.findByText("Arrangement saved")).toBeInTheDocument();
   });
 

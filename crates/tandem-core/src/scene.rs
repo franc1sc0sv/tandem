@@ -43,6 +43,11 @@ pub struct Scene {
     /// A machine that has to be on even if no monitor shows it.
     #[serde(default)]
     pub require_on: Option<Machine>,
+    /// Both machines have to be on, without touching the arrangement (T-369): the default "Work"
+    /// scene. Before, "Work" carried the arrangement there was when pairing and applying it put
+    /// that preset back over the one the user chose.
+    #[serde(default)]
+    pub both_on: bool,
     /// Global shortcut (all keys at once), with the `KeyboardEvent.code` names.
     /// Empty = no shortcut.
     #[serde(default)]
@@ -63,16 +68,17 @@ impl Scene {
             monitors: Vec::new(),
             layout: None,
             require_on: None,
+            both_on: false,
             shortcut: Vec::new(),
         }
     }
 
     /// The machines that have to be on with the scene in place: the one it asks for, the
-    /// ones some monitor shows and, with an arrangement, both.
+    /// ones some monitor shows and, with an arrangement or `both_on`, both.
     pub fn needs(&self) -> BTreeSet<Machine> {
         let mut needs: BTreeSet<Machine> = self.monitors.iter().map(|(_, m)| *m).collect();
         needs.extend(self.require_on);
-        if self.layout.is_some() {
+        if self.layout.is_some() || self.both_on {
             needs.extend(Machine::ALL);
         }
         needs
@@ -106,11 +112,11 @@ impl Scene {
                     machine: *machine,
                 }),
         );
-        if let Some(layout) = self.layout
-            && current != Some(layout)
+        if let Some(layout) = &self.layout
+            && current.as_ref() != Some(layout)
         {
             steps.push(Step::Arrange {
-                layout: Some(layout),
+                layout: Some(layout.clone()),
             });
         }
         if steps.len() > power {
@@ -155,7 +161,7 @@ impl Scene {
                 ));
             }
         }
-        None
+        self.layout.as_ref().and_then(Arrangement::problem)
     }
 }
 
@@ -173,9 +179,9 @@ fn default_shortcut(n: u8) -> Vec<String> {
     ]
 }
 
-/// The scenes created when pairing: "Work" (both, with the current arrangement) and
+/// The scenes created when pairing: "Work" (both on, the arrangement as the user has it) and
 /// "Only <A>" and "Only <B>" with the real names. Their monitors are assigned by T-111.
-pub fn default_scenes(machines: &Machines, arrangement: Option<Arrangement>) -> Vec<Scene> {
+pub fn default_scenes(machines: &Machines) -> Vec<Scene> {
     let only = |side: Machine, n: u8| {
         let icon = match machines.get(side).map(|i| i.os) {
             Some(Os::Windows) => "tower",
@@ -193,13 +199,30 @@ pub fn default_scenes(machines: &Machines, arrangement: Option<Arrangement>) -> 
     };
     vec![
         Scene {
-            layout: Some(arrangement.unwrap_or_default()),
+            both_on: true,
             shortcut: default_shortcut(1),
             ..Scene::new("work", "Work")
         },
         only(Machine::A, 2),
         only(Machine::B, 3),
     ]
+}
+
+/// A "Work" scene from before T-369 carried the preset there was when pairing, and applying it
+/// put that preset back over the arrangement the user chose. It is the pairing default, never
+/// edited from the UI (the scene editor keeps the layout as is), so it becomes "both on, without
+/// touching the arrangement". A layout with a custom order was chosen by a person and stays.
+/// `true` if it changed something.
+pub fn migrate_work_layout(desk: &mut Desk) -> bool {
+    let mut changed = false;
+    for s in &mut desk.scenes {
+        if s.id == "work" && s.layout.as_ref().is_some_and(|l| !l.is_custom()) {
+            s.layout = None;
+            s.both_on = true;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Sets the default scenes in `desk` if it knows both machines and has none.
@@ -212,7 +235,7 @@ pub fn add_defaults(desk: &mut Desk) -> bool {
     }
     let keys = |k: &[String]| k.iter().cloned().collect::<BTreeSet<String>>();
     let mut taken = vec![keys(&desk.shortcuts.lock)];
-    let mut scenes = default_scenes(&desk.machines, desk.arrangement);
+    let mut scenes = default_scenes(&desk.machines);
     for s in &mut scenes {
         let k = keys(&s.shortcut);
         if taken.contains(&k) {
@@ -237,7 +260,7 @@ pub fn are_defaults(scenes: &[Scene], desk: &Desk) -> bool {
         shortcut: Vec::new(),
         ..s.clone()
     };
-    let defaults = default_scenes(&desk.machines, desk.arrangement);
+    let defaults = default_scenes(&desk.machines);
     scenes.len() == defaults.len()
         && scenes
             .iter()
@@ -356,8 +379,11 @@ pub fn detect<'a>(
         .filter(|(_, s)| {
             !s.monitors.is_empty()
                 && s.holds(state)
-                && s.layout
-                    .is_none_or(|l| desk.arrangement.unwrap_or_default() == l)
+                && s.layout.as_ref().is_none_or(|l| {
+                    desk.arrangement
+                        .as_ref()
+                        .map_or(*l == Arrangement::default(), |d| d == l)
+                })
                 && s.monitors
                     .iter()
                     .all(|(m, machine)| shows.get(m) == Some(machine))
@@ -409,21 +435,21 @@ mod tests {
         Arrangement {
             a_side: Side::Left,
             align: Align::Center,
+            ..Default::default()
         }
     }
 
     #[test]
-    fn the_defaults_use_the_real_names_and_the_current_arrangement() {
-        let up = Arrangement {
-            a_side: Side::Up,
-            align: Align::Start,
-        };
-        let s = default_scenes(&machines(), Some(up));
+    fn the_defaults_use_the_real_names_and_keep_the_arrangement() {
+        let s = default_scenes(&machines());
         let names: Vec<&str> = s.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["Work", "Only MacBook Pro", "Only Desktop-PC"]);
         let ids: Vec<&str> = s.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["work", "only-a", "only-b"]);
-        assert_eq!(s[0].layout, Some(up));
+        // "Work" asks for both machines without carrying an arrangement: applying it never puts
+        // a preset back over the one the user chose (T-369).
+        assert_eq!(s[0].layout, None);
+        assert!(s[0].both_on);
         assert_eq!(s[0].needs(), BTreeSet::from(Machine::ALL));
         assert_eq!(s[1].needs(), BTreeSet::from([Machine::A]));
         assert_eq!(s[2].needs(), BTreeSet::from([Machine::B]));
@@ -436,11 +462,60 @@ mod tests {
             s.iter()
                 .all(|s| s.monitors.is_empty() && s.problem().is_none())
         );
-        // Without a declared arrangement, "Work" carries the default one.
-        assert_eq!(
-            default_scenes(&machines(), None)[0].layout,
-            Some(Arrangement::default())
+    }
+
+    #[test]
+    fn applying_work_does_not_touch_a_custom_order() {
+        let custom = Arrangement {
+            a_side: Side::Right,
+            order: vec![
+                crate::ScreenRef::new(Machine::B, "pc"),
+                crate::ScreenRef::new(Machine::A, "34"),
+                crate::ScreenRef::new(Machine::A, "builtin"),
+            ],
+            ..Default::default()
+        };
+        let work = default_scenes(&machines()).remove(0);
+        let both = State {
+            on: crate::Powered::both(),
+            scene: None,
+        };
+        let plan = work
+            .plan(&both, Some(custom), &Abilities::default())
+            .unwrap();
+        assert!(
+            plan.steps
+                .iter()
+                .all(|s| !matches!(s, Step::Arrange { .. })),
+            "{plan:?}"
         );
+    }
+
+    #[test]
+    fn an_old_work_scene_stops_carrying_the_pairing_preset() {
+        let mut d = Desk {
+            machines: machines(),
+            ..Desk::default()
+        };
+        d.scenes = default_scenes(&d.machines);
+        d.scenes[0].layout = Some(Arrangement::default());
+        d.scenes[0].both_on = false;
+        let mut kept = Scene::new("game", "Game");
+        kept.layout = Some(Arrangement::default());
+        d.scenes.push(kept.clone());
+        assert!(migrate_work_layout(&mut d));
+        assert_eq!(d.scenes[0], default_scenes(&d.machines)[0]);
+        assert_eq!(
+            d.scenes[3], kept,
+            "a scene a person made keeps its arrangement"
+        );
+        assert!(!migrate_work_layout(&mut d));
+        // A custom order in "Work" was chosen by a person: it stays.
+        d.scenes[0].layout = Some(Arrangement {
+            order: vec![crate::ScreenRef::new(Machine::A, "x")],
+            ..Default::default()
+        });
+        assert!(!migrate_work_layout(&mut d));
     }
 
     #[test]
@@ -522,16 +597,23 @@ mod tests {
 
     #[test]
     fn swapping_sides_keeps_what_each_monitor_shows() {
-        let mut s = default_scenes(&machines(), Some(left())).remove(1);
+        let mut s = default_scenes(&machines()).remove(1);
         s.monitors = vec![("m34".into(), Machine::A)];
         let w = s.clone().swapped();
         assert_eq!(w.monitors, [("m34".to_owned(), Machine::B)]);
         assert_eq!(w.require_on, Some(Machine::B));
         assert_eq!(w.clone().swapped(), s);
-        let t = default_scenes(&machines(), Some(left()))
-            .remove(0)
-            .swapped();
-        assert_eq!(t.layout, Some(left().swapped()));
+        let mut t = Scene::new("t", "T");
+        t.layout = Some(Arrangement {
+            order: vec![crate::ScreenRef::new(Machine::A, "1")],
+            ..left()
+        });
+        let t = t.swapped();
+        assert_eq!(t.layout.as_ref().map(|l| l.a_side), Some(Side::Right));
+        assert_eq!(
+            t.layout.map(|l| l.order),
+            Some(vec![crate::ScreenRef::new(Machine::B, "1")])
+        );
     }
 
     #[test]
@@ -644,8 +726,14 @@ mod tests {
             detect(&d, &both, &shows(Machine::B)).map(|s| s.id.as_str()),
             Some("work")
         );
-        // With another arrangement, "Work" is not in place: "Only B" remains.
+        // "Work" does not carry an arrangement (T-369): with any other, it is still in place.
         d.arrangement = Some(left().swapped());
+        assert_eq!(
+            detect(&d, &both, &shows(Machine::B)).map(|s| s.id.as_str()),
+            Some("work")
+        );
+        // A scene that does carry one is only in place with it.
+        d.scenes[0].layout = Some(left());
         assert_eq!(
             detect(&d, &both, &shows(Machine::B)).map(|s| s.id.as_str()),
             Some("only-b")
@@ -665,7 +753,7 @@ mod tests {
 
     #[test]
     fn renaming_a_machine_renames_its_only_scene() {
-        let mut s = default_scenes(&machines(), None);
+        let mut s = default_scenes(&machines());
         s[2].name = "Gaming".into();
         rename_machine(&mut s, Machine::A, "MacBook Pro", "Mac");
         rename_machine(&mut s, Machine::B, "Desktop-PC", "Tower");

@@ -1,8 +1,32 @@
 <script lang="ts">
   // Arrangement (V3-Arrangement, D18): the screens at physical scale, centered by themselves; the panel of the
   // chosen one with its data, the 4-slot mini plan for the other machine and the alignment.
-  // No X/Y. "Save" is a change of the shared desk (T-099).
-  import { ALIGNS, SIDES, SIDE_LABEL, SLOTS, alignLabels, draw, fillOf, initialSelection, isVertical, panelFor, placeOther, wallOf, type Align, type Arrangement, type LayoutScreen, type Side } from "../lib/arrangement";
+  // No X/Y. "Save" is a change of the shared desk (T-099). The screens can be dragged into an order
+  // of the user's own (T-369), which the 4 slots (presets) only replace when clicked.
+  import {
+    ALIGNS,
+    SIDES,
+    SIDE_LABEL,
+    SLOTS,
+    alignLabels,
+    dragTo,
+    draw,
+    fillOf,
+    initialSelection,
+    isCustom,
+    isVertical,
+    nudge,
+    panelFor,
+    placeOther,
+    sameArrangement as same,
+    systemOrderDiffers,
+    wallOf,
+    type Align,
+    type Arrangement,
+    type Edge,
+    type LayoutScreen,
+    type Side,
+  } from "../lib/arrangement";
   import { useStore } from "../lib/context";
   import { formatHash } from "../lib/routes";
   import PageHeader from "../shell/PageHeader.svelte";
@@ -58,13 +82,57 @@
     return `${pos}border:1.5px solid ${colorOf(s)};background:${fillOf(colorOf(s))};`;
   }
 
-  const edgeStyle = $derived.by(() => {
-    const e = drawing.edge;
-    if (!e) return "";
-    return e.vertical ? `left:calc(${e.left}% - 1.5px);top:${e.top}%;width:3px;height:${e.length}%` : `left:${e.left}%;top:calc(${e.top}% - 1.5px);height:3px;width:${e.length}%`;
-  });
+  const edgeStyle = (e: Edge) =>
+    e.vertical ? `left:calc(${e.left}% - 1.5px);top:${e.top}%;width:3px;height:${e.length}%` : `left:${e.left}%;top:calc(${e.top}% - 1.5px);height:3px;width:${e.length}%`;
 
-  const same = (x: Arrangement, y: Arrangement) => x.aSide === y.aSide && x.align === y.align;
+  const custom = $derived(isCustom(arrangement));
+  const differs = $derived(systemOrderDiffers(layout).flatMap((m) => (desk.machines[m] ? [desk.machines[m]] : [])));
+
+  // ---- Dragging the screens into a custom order (T-369) ----
+  let stage: HTMLDivElement | null = $state(null);
+  /** The screen being dragged and how far, in percent of the canvas. */
+  let drag: { id: string; from: number; dx: number; moved: boolean } | null = $state(null);
+
+  const pct = (clientX: number) => {
+    const r = stage?.getBoundingClientRect();
+    return r && r.width > 0 ? ((clientX - r.left) / r.width) * 100 : 0;
+  };
+
+  function grab(e: PointerEvent, s: LayoutScreen) {
+    if (!s.usable || !s.machine || e.button !== 0) return;
+    (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+    drag = { id: s.id, from: pct(e.clientX), dx: 0, moved: false };
+  }
+
+  function follow(e: PointerEvent) {
+    if (!drag) return;
+    const dx = pct(e.clientX) - drag.from;
+    drag = { ...drag, dx, moved: drag.moved || Math.abs(dx) > 1 };
+  }
+
+  function drop(e: PointerEvent) {
+    const d = drag;
+    drag = null;
+    if (!d?.moved) return;
+    const b = drawing.boxes.find((x) => x.id === d.id);
+    if (!b) return;
+    const next = dragTo(layout, drawing, d.id, b.left + b.width / 2 + d.dx);
+    picked = d.id;
+    if (next) {
+      awaiting = null;
+      draft = next;
+    }
+    e.preventDefault();
+  }
+
+  function keys(e: KeyboardEvent, s: LayoutScreen) {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    const next = nudge(layout, s.id, e.key === "ArrowLeft" ? -1 : 1);
+    e.preventDefault();
+    if (!next) return;
+    awaiting = null;
+    draft = next;
+  }
 
   function place(slot: Side) {
     const m = panel?.screen.machine;
@@ -121,20 +189,35 @@
   <div class="row">
     <Card tag="section" label="Arrangement canvas" class="canvas">
       <div class="board">
-        <div class="stage" style="aspect-ratio:{drawing.aspect}">
+        <div class="stage" style="aspect-ratio:{drawing.aspect}" bind:this={stage}>
           {#each layout.screens as s (s.id)}
-            <button type="button" class="scr" class:on={s.id === selected} style={boxStyle(s.id)} aria-pressed={s.id === selected} onclick={() => (picked = s.id)}>
+            <button
+              type="button"
+              class="scr"
+              class:on={s.id === selected}
+              class:dragging={drag?.id === s.id && drag.moved}
+              style="{boxStyle(s.id)}{drag?.id === s.id && drag.moved ? `transform:translateX(${(drag.dx / 100) * (stage?.clientWidth ?? 0)}px);` : ''}"
+              aria-pressed={s.id === selected}
+              aria-roledescription={s.usable && s.machine ? "draggable screen" : undefined}
+              onclick={() => (picked = s.id)}
+              onpointerdown={(e) => grab(e, s)}
+              onpointermove={follow}
+              onpointerup={drop}
+              onpointercancel={() => (drag = null)}
+              onkeydown={(e) => keys(e, s)}
+            >
               <b>{s.name}</b>
               <span class="mono res">{s.usable ? s.res : "disconnected"}</span>
             </button>
           {/each}
-          {#if drawing.edge}<div class="xedge" style={edgeStyle}></div>{/if}
+          {#each drawing.edges as e, i (i)}<div class="xedge" style={edgeStyle(e)}></div>{/each}
         </div>
         <div class="legend">
           {#each machines as m (m.id)}
             <span class="li"><span class="sw" style="border-color:{m.color}"></span>{m.name}</span>
           {/each}
-          {#if drawing.edge}<span class="li"><span class="ln"></span>Crossing edge</span>{/if}
+          {#if drawing.edge}<span class="li"><span class="ln"></span>{drawing.edges.length > 1 ? "Crossing edges" : "Crossing edge"}</span>{/if}
+          <span class="li hint">{custom ? "Custom order · drag a screen to move it" : "Drag a screen to set your own order"}</span>
         </div>
       </div>
     </Card>
@@ -174,6 +257,15 @@
             </div>
           </div>
 
+          {#if custom}
+            <div class="custom" role="status">
+              <Icon name="check" size={14} stroke={2} />Custom order: it stays until you pick a side below.
+            </div>
+          {/if}
+          {#each differs as m (m.id)}
+            <div class="locked"><Icon name="warn" size={16} stroke={2} />{m.name} has these screens in another order in its display settings: between them the cursor follows the system.</div>
+          {/each}
+
           {#if panel.other}
             {@const o = panel.other}
             {@const slot = SLOTS[panel.shown]}
@@ -189,7 +281,7 @@
                     class="slot"
                     style="left:{p.left}%;top:{p.top}%;width:{p.width}%;height:{p.height}%"
                     aria-label={SIDE_LABEL[side]}
-                    aria-checked={panel.shown === side}
+                    aria-checked={!custom && panel.shown === side}
                     onclick={() => place(side)}><Icon name={SLOT_ICON[side]} size={15} stroke={2.2} /></button
                   >
                 {/each}
@@ -297,6 +389,22 @@
   .res {
     font-size: 11px;
     color: #c4c6cc;
+  }
+  .scr.dragging {
+    transition: box-shadow 0.25s;
+    cursor: grabbing;
+    z-index: 5 !important;
+    box-shadow: 0 0 0 3px rgba(232, 232, 235, 0.22);
+  }
+  .hint {
+    color: #6f727b;
+  }
+  .custom {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: #b9bcc4;
   }
   .xedge {
     position: absolute;

@@ -515,7 +515,7 @@ impl Agent {
             clock.history = std::mem::take(&mut clock.history).swapped();
             let synced = clock.stamp.rev > 0;
             self.desk.send_modify(|d| {
-                let arrangement = d.arrangement;
+                let arrangement = d.arrangement.clone();
                 *d = std::mem::take(d).swap_sides();
                 // An arrangement that never synced is not a physical place to preserve: it is the
                 // one there was with the new sides. Flipping it would leave both new installations
@@ -2040,6 +2040,7 @@ pub(crate) mod tests {
         theirs.desk.arrangement = Some(tandem_core::Arrangement {
             a_side: Side::Right,
             align: tandem_core::Align::Start,
+            ..Default::default()
         });
         a.receive_desk(theirs.clone());
         assert!(rx.has_changed().unwrap());
@@ -2100,13 +2101,14 @@ pub(crate) mod tests {
         let arr = tandem_core::Arrangement {
             a_side: Side::Up,
             align: tandem_core::Align::End,
+            ..Default::default()
         };
         let Reply::Desk(d) = a.handle(UiCommand::EditDesk {
-            patch: DeskPatch::Arrangement(Some(arr)),
+            patch: DeskPatch::Arrangement(Some(arr.clone())),
         }) else {
             panic!("no desk");
         };
-        assert_eq!(d.arrangement, Some(arr));
+        assert_eq!(d.arrangement.as_ref(), Some(&arr));
         let lock = tandem_core::Shortcuts {
             lock: vec!["NotAKey".into()],
         };
@@ -2660,6 +2662,7 @@ pub(crate) mod tests {
         desk.arrangement = Some(tandem_core::Arrangement {
             a_side: Side::Right,
             align: tandem_core::Align::Start,
+            ..Default::default()
         });
         b.set_desk(desk).unwrap();
         b.adopt_side(Machine::B);

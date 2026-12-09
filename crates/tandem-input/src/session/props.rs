@@ -121,6 +121,7 @@ fn layout_mixed_scales() -> crate::geometry::Layout {
             b,
             a_side: Side::Right,
             align: None,
+            ..Default::default()
         },
         LayoutOptions { corner_margin: 0.0 },
     )
@@ -185,6 +186,7 @@ proptest! {
                 b: vec![Screen::new("b".into(), Rect::new(0, 0, 3440, 1440), local_scale)],
                 a_side: Side::Right,
                 align: None,
+                ..Default::default()
             },
             LayoutOptions { corner_margin: 0.0 },
         )

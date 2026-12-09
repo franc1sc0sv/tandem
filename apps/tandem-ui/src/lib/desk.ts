@@ -120,7 +120,10 @@ export function sceneOf(layout: LayoutView, names: Record<Machine, string>, colo
   let edge: DeskScene["edge"] = null;
   const main = mainOf(usable.screens, "b");
   const box = d.boxes.find((x) => x.id === main?.id);
-  if (d.edge && box) {
+  if (d.edge && (layout.arrangement.order?.length ?? 0) > 0) {
+    // A custom order (T-369): the edge is between the two neighbours, where the drawing puts it.
+    edge = d.edge;
+  } else if (d.edge && box) {
     const side: Side = layout.arrangement.aSide;
     edge = d.edge.vertical
       ? { vertical: true, left: side === "left" ? box.left : box.left + box.width, top: d.edge.top, length: d.edge.length }

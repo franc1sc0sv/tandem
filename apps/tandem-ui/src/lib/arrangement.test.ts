@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { ALIGNS, DEFAULT_ARRANGEMENT, OPPOSITE, SIDES, alignLabels, draw, exitSide, fillOf, initialSelection, panelFor, placeOther, placePhysical, ratioLabel, wallOf, type Box, type LayoutScreen, type LayoutView } from "./arrangement";
+import { ALIGNS, DEFAULT_ARRANGEMENT, OPPOSITE, SIDES, alignLabels, dragTo, draw, exitSide, fillOf, initialSelection, isCustom, nudge, panelFor, placeOther, placePhysical, ratioLabel, rowOf, sameArrangement, systemOrderDiffers, wallOf, withRow, type Box, type LayoutScreen, type LayoutView } from "./arrangement";
 import { demoDesk, demoOptions } from "./store/demo";
 
 const screen = (id: string, machine: "a" | "b" | null, w: number, h: number, usable = true, x = 0, y = 0): LayoutScreen => ({
@@ -312,6 +312,77 @@ describe("screens at their physical size (T-356)", () => {
     const [, f] = placePhysical([wide, far]);
     expect(f!.x).toBeCloseTo(5000 * (in_(797) / 3440), 6);
     expect(placePhysical([])).toEqual([]);
+  });
+});
+
+describe("custom order (T-369)", () => {
+  // The Mac with the 34" to the left of its built-in display (as macOS has them), the PC with one screen.
+  const mac34 = screen("a:34", "a", 31, 13, true, -31, 0);
+  const builtin = screen("a:laptop", "a", 13, 8, true, 0, 0);
+  const pc = screen("b:27", "b", 23, 13, true, 0, 0);
+  const view = (order?: string[], aSide: "left" | "right" = "left"): LayoutView => ({ screens: [mac34, builtin, pc], arrangement: { aSide, align: "center", ...(order ? { order } : {}) } });
+
+  it("without an order the row is the preset's", () => {
+    expect(isCustom(view().arrangement)).toBe(false);
+    expect(rowOf(view())).toEqual(["a:34", "a:laptop", "b:27"]);
+    expect(rowOf(view(undefined, "right"))).toEqual(["b:27", "a:34", "a:laptop"]);
+  });
+
+  it("dragging a screen produces the custom order patch", () => {
+    const v = view();
+    const d = draw(v);
+    const pcBox = d.boxes.find((b) => b.id === "b:27")!;
+    // The PC dropped at the far left: before the 34".
+    const next = dragTo(v, d, "b:27", 0.5);
+    expect(next).toEqual({ aSide: "right", align: "center", order: ["b:27", "a:34", "a:laptop"] });
+    // Dropped where it already is, a preset becomes custom with the same row; a custom one does not change.
+    expect(dragTo(v, d, "b:27", pcBox.left + pcBox.width / 2)?.order).toEqual(["a:34", "a:laptop", "b:27"]);
+    expect(dragTo(view(next!.order, "right"), draw(view(next!.order, "right")), "b:27", 0.5)).toBeNull();
+    // The Mac's screens reversed, the PC between them.
+    const mixed = withRow(v.arrangement, ["a:laptop", "b:27", "a:34"]);
+    expect(mixed).toEqual({ aSide: "left", align: "center", order: ["a:laptop", "b:27", "a:34"] });
+    expect(nudge(view(mixed.order), "b:27", 1)?.order).toEqual(["a:laptop", "a:34", "b:27"]);
+    expect(nudge(view(mixed.order), "a:laptop", -1)).toBeNull();
+  });
+
+  it("the drawing follows the order, with an edge per pair of neighbours of different machines", () => {
+    const d = draw(view(["a:laptop", "b:27", "a:34"]));
+    const left = (id: string) => d.boxes.find((b) => b.id === id)!.left;
+    expect(left("a:laptop")).toBeLessThan(left("b:27"));
+    expect(left("b:27")).toBeLessThan(left("a:34"));
+    expect(d.edges).toHaveLength(2);
+    expect(d.edge).toEqual(d.edges[0]);
+    expect(d.edges.every((e) => e.vertical)).toBe(true);
+    // Two screens of the same machine side by side have no edge between them.
+    expect(draw(view(["b:27", "a:34", "a:laptop"])).edges).toHaveLength(1);
+  });
+
+  it("a screen that is gone keeps its slot and comes back to it", () => {
+    const order = ["b:27", "a:34", "a:laptop"];
+    const without: LayoutView = { screens: [builtin, pc], arrangement: { aSide: "right", align: "center", order } };
+    expect(rowOf(without)).toEqual(["b:27", "a:laptop"]);
+    // Moving the others while it is gone does not lose it: it goes back after the one it followed.
+    const moved = withRow(without.arrangement, ["a:laptop", "b:27"]);
+    expect(moved.order).toEqual(["a:laptop", "b:27", "a:34"]);
+    expect(rowOf({ screens: [mac34, builtin, pc], arrangement: { aSide: "right", align: "center", order } })).toEqual(order);
+  });
+
+  it("a screen the order does not name joins its machine", () => {
+    expect(rowOf(view(["b:27", "a:34"]))).toEqual(["b:27", "a:34", "a:laptop"]);
+    expect(rowOf(view(["a:laptop"]))).toEqual(["a:laptop", "a:34", "b:27"]);
+  });
+
+  it("a preset clicked replaces the order; the alignment keeps it", () => {
+    const arr = { aSide: "right" as const, align: "center" as const, order: ["b:27", "a:34", "a:laptop"] };
+    expect(placeOther(arr, "a", "left")).toEqual({ aSide: "right", align: "center" });
+    expect(sameArrangement(arr, { ...arr, order: [...arr.order] })).toBe(true);
+    expect(sameArrangement(arr, { aSide: "right", align: "center" })).toBe(false);
+  });
+
+  it("tells when the order goes against the system's own one", () => {
+    expect(systemOrderDiffers(view())).toEqual([]);
+    expect(systemOrderDiffers(view(["b:27", "a:34", "a:laptop"]))).toEqual([]);
+    expect(systemOrderDiffers(view(["b:27", "a:laptop", "a:34"]))).toEqual(["a"]);
   });
 });
 

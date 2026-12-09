@@ -223,12 +223,17 @@ pub fn with_desk(
         }
     }
     fill_machines(&mut doc, &desk.machines)?;
-    match desk.arrangement {
+    match &desk.arrangement {
         Some(a) => {
             let arrangement = section(&mut doc, "arrangement")?;
             arrangement.remove("offset");
             arrangement.insert("a_side", toml_edit::value(side_str(a.a_side)));
             arrangement.insert("align", toml_edit::value(align_str(a.align)));
+            if a.order.is_empty() {
+                arrangement.remove("order");
+            } else {
+                arrangement.insert("order", Item::Value(Value::Array(order_array(&a.order))));
+            }
         }
         None => {
             doc.remove("arrangement");
@@ -296,14 +301,20 @@ fn write_scenes(doc: &mut DocumentMut, scenes_of: &[tandem_core::Scene]) {
                 .collect();
             t.insert("monitors", Item::Value(Value::Array(monitors)));
         }
-        if let Some(layout) = s.layout {
+        if let Some(layout) = &s.layout {
             let mut l = toml_edit::InlineTable::new();
             l.insert("a_side", side_str(layout.a_side).into());
             l.insert("align", align_str(layout.align).into());
+            if !layout.order.is_empty() {
+                l.insert("order", Value::Array(order_array(&layout.order)));
+            }
             t.insert("layout", Item::Value(Value::InlineTable(l)));
         }
         if let Some(machine) = s.require_on {
             t.insert("require_on", toml_edit::value(machine.as_str()));
+        }
+        if s.both_on {
+            t.insert("both_on", toml_edit::value(true));
         }
         if !s.shortcut.is_empty() {
             let keys: toml_edit::Array = s.shortcut.iter().map(String::as_str).collect();
@@ -413,6 +424,19 @@ fn fill_builtin(
         }
     }
     Ok(())
+}
+
+/// The custom order of the arrangement (T-369), as `[{ machine = "b", id = "…" }, …]`.
+fn order_array(order: &[tandem_core::ScreenRef]) -> toml_edit::Array {
+    order
+        .iter()
+        .map(|r| {
+            let mut t = toml_edit::InlineTable::new();
+            t.insert("machine", r.machine.as_str().into());
+            t.insert("id", r.id.as_str().into());
+            Value::InlineTable(t)
+        })
+        .collect()
 }
 
 fn side_str(side: Side) -> &'static str {
@@ -666,10 +690,11 @@ scale = 2.0
         sync.desk.arrangement = Some(Arrangement {
             a_side: Side::Up,
             align: Align::End,
+            ..Default::default()
         });
         sync.desk.shortcuts.lock = vec!["ControlLeft".into(), "KeyL".into()];
         sync.desk.prefs.drag_files = false;
-        sync.desk.scenes = tandem_core::default_scenes(&sync.desk.machines, None);
+        sync.desk.scenes = tandem_core::default_scenes(&sync.desk.machines);
         sync.desk.scenes[1].monitors = vec![("lc34-01".into(), Machine::A)];
         sync.desk.modules.set(Machine::B, "clipboard", false);
         sync.stamp.at = 1_763_400_000_000;
@@ -933,8 +958,24 @@ scale = 2.0
             (
                 proptest::sample::select(tandem_core::Side::ALL.to_vec()),
                 proptest::sample::select(Align::ALL.to_vec()),
+                // A custom order (T-369): some screens of both machines, each one once.
+                proptest::collection::btree_set((any::<bool>(), 0u8..4), 0..5),
             )
-                .prop_map(|(a_side, align)| Arrangement { a_side, align }),
+                .prop_map(|(a_side, align, order)| Arrangement {
+                    a_side,
+                    align,
+                    order: order
+                        .into_iter()
+                        .map(|(a, n)| {
+                            let m = if a {
+                                tandem_core::Machine::A
+                            } else {
+                                tandem_core::Machine::B
+                            };
+                            tandem_core::ScreenRef::new(m, format!("s{n}"))
+                        })
+                        .collect(),
+                }),
         );
         (
             (
@@ -974,14 +1015,14 @@ scale = 2.0
                             .into_iter()
                             .filter(|s| seen.insert((s.machine, s.id.clone())))
                             .collect(),
-                        arrangement,
+                        arrangement: arrangement.clone(),
                         scenes: scenes
                             .into_iter()
                             .enumerate()
                             .map(|(i, id)| Scene {
                                 icon: "play".into(),
                                 monitors: vec![(format!("m{i}"), Machine::ALL[i % 2])],
-                                layout: arrangement,
+                                layout: arrangement.clone(),
                                 require_on: (i == 1).then_some(Machine::B),
                                 shortcut: vec!["AltLeft".into(), format!("Digit{i}")],
                                 ..Scene::new(id.clone(), id.to_uppercase())

@@ -1226,7 +1226,7 @@ export class DemoSource implements Source {
   /** Simulates the other machine: the code appears and, on confirming, it confirms too. */
   async setArrangement(a: Arrangement): Promise<ActResult> {
     if (this.desk.trouble === "no-agent") return { ok: false, reason: "The Tandem agent is not running on this machine" };
-    this.set({ ...this.desk, layout: { ...this.desk.layout, arrangement: { ...a } } });
+    this.set({ ...this.desk, layout: { ...this.desk.layout, arrangement: { ...a, ...(a.order ? { order: [...a.order] } : {}) } } });
     return { ok: true, text: "Arrangement saved" };
   }
 
