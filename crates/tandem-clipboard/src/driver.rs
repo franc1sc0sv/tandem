@@ -249,6 +249,18 @@ async fn next_focus(focus: &mut Option<watch::Receiver<bool>>) -> Option<bool> {
     }
 }
 
+/// Reading or writing the system clipboard can block for seconds (on Windows,
+/// `GetClipboardData` waits for the owner app to render a delayed format, and a hung owner
+/// makes it wait long): on a multi-thread runtime the worker hands its other tasks over
+/// first, so the agent's runtime does not stall with it (T-367).
+fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
 /// Whether the system counter moved since the last time.
 fn changed<C: Clipboard>(clipboard: &mut C, last: &Option<u64>) -> bool {
     match clipboard.change_count() {
@@ -274,7 +286,7 @@ fn read_local<C: Clipboard>(
         Ok(n) => *last = Some(n),
         Err(e) => tracing::debug!("clipboard: counter: {e}"),
     }
-    match clipboard.read() {
+    match blocking(|| clipboard.read()) {
         Ok(c) => {
             if let Some(n) = backoff.succeeded() {
                 tracing::info!("clipboard: could be read again after {n} attempts");
@@ -304,7 +316,7 @@ async fn apply<C: Clipboard>(
         match action {
             Action::Send(msg) => tx.send(&msg).await?,
             Action::Write(content) => {
-                if let Err(e) = clipboard.write(&content) {
+                if let Err(e) = blocking(|| clipboard.write(&content)) {
                     tracing::error!("clipboard: could not write: {e}");
                 }
                 // Our own write is not a user change: it is not even read.

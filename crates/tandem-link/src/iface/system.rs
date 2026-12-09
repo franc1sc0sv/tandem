@@ -28,9 +28,14 @@ impl SystemInterfaces {
         let (tx, state) = watch::channel(read());
         let task = tokio::spawn(async move {
             let mut tick = tokio::time::interval(POLL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                let now = read();
+                // `GetAdaptersAddresses` and SetupAPI can take seconds while an adapter
+                // comes and goes (the USB4 cable): never on a runtime thread (T-367).
+                let Ok(now) = tokio::task::spawn_blocking(read).await else {
+                    continue;
+                };
                 tx.send_if_modified(|old| {
                     let changed = *old != now;
                     if changed {

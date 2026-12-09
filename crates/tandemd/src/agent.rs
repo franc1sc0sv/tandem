@@ -310,7 +310,9 @@ impl Agent {
         let mut cfg = cfg;
         // This machine's MAC, so the other saves it when pairing (T-159).
         if cfg.power.mac.is_none() {
-            cfg.power.mac = tandem_power::nic::detect();
+            // PowerShell on Windows: seconds, at startup (T-367).
+            cfg.power.mac =
+                crate::stall::offload("reading this machine's MAC", tandem_power::nic::detect);
         }
         let local = Arc::new(crate::power::PowerSteps::for_machine(&cfg));
         Self::with_local_steps(cfg, store, local)

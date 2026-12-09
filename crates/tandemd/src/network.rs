@@ -80,6 +80,10 @@ pub struct NetOptions {
     /// Tests feed here the pairing announcements the LAN would deliver (CI has no
     /// multicast); without it they come from mDNS if `mdns` is on.
     pub offers: Option<watch::Receiver<Vec<SocketAddr>>>,
+    /// Where the endpoint, its connections, the link manager and the answers to the
+    /// other's pings run (T-367, [`crate::stall::LinkRuntime`]). Without it, the caller's
+    /// runtime: the tests keep everything on theirs (and its paused clock).
+    pub runtime: Option<tokio::runtime::Handle>,
 }
 
 impl Default for NetOptions {
@@ -93,6 +97,7 @@ impl Default for NetOptions {
             dial: true,
             stale_after: crate::offer::DEFAULT_STALE_AFTER,
             offers: None,
+            runtime: None,
         }
     }
 }
@@ -448,6 +453,10 @@ impl Network {
         trust: TrustStore,
         opts: NetOptions,
     ) -> Result<Self, NetError> {
+        // Everything spawned from here on (the endpoint's driver included) lands on the
+        // network's runtime, if it has one.
+        let runtime = opts.runtime.clone();
+        let _enter = runtime.as_ref().map(tokio::runtime::Handle::enter);
         let net_cfg = &agent.config().network;
         let wanted = opts.bind.unwrap_or_else(|| default_bind(net_cfg.port));
         // The first peer in trust: for now an agent pairs with just one.
@@ -529,6 +538,14 @@ impl Drop for Network {
 }
 
 impl Shared {
+    /// The network's runtime for what is spawned from outside it (the IPC, the UI).
+    fn enter(&self) -> Option<tokio::runtime::EnterGuard<'_>> {
+        self.opts
+            .runtime
+            .as_ref()
+            .map(tokio::runtime::Handle::enter)
+    }
+
     fn stop(&self) {
         self.accept.abort();
         self.desk_follow.abort();
@@ -547,6 +564,7 @@ impl Shared {
     /// First, this machine's side is set to what the two keys say (DECISIONS A1).
     /// `settled` says when a rejection from the other agent means it forgot this one.
     fn follow(self: &Arc<Self>, peer: TrustedPeer, settled: Settled) {
+        let _enter = self.enter();
         let TrustedPeer { public_key, name } = peer;
         tracing::info!(peer = %name, key = %public_key.to_hex(), "peer paired");
         let agent = &self.agent;
@@ -649,6 +667,7 @@ impl Shared {
     /// Forgets the peer: removes it from trust, stops looking for it and cuts its
     /// connections. If trust cannot be saved, nothing changes.
     fn forget(&self, notify: bool) -> Result<(), String> {
+        let _enter = self.enter();
         let mut following = lock(&self.peer);
         let Some(key) = following.as_ref().map(|f| f.key) else {
             return Err(NOT_PAIRED.into());
@@ -717,6 +736,7 @@ impl Shared {
         if let Some(name) = self.paired_name() {
             return Err(already_paired(&name));
         }
+        let _enter = self.enter();
         let mut slot = lock(&self.pairing);
         if slot.as_ref().is_some_and(|p| !p.task.is_finished()) {
             return Err(PAIRING_IN_PROGRESS.into());
@@ -923,7 +943,7 @@ async fn supervise(
             os: local_os(),
             port: agent.config().network.port,
             discovery: scoped.clone(),
-            assigner: Arc::new(SystemAssigner),
+            assigner: Arc::new(OffloadedAssigner),
             notices: notices.clone(),
         })
     };
@@ -1183,6 +1203,22 @@ async fn changed<T>(rx: &mut Option<watch::Receiver<T>>) -> Result<(), watch::er
     match rx {
         Some(rx) => rx.changed().await,
         None => std::future::pending().await,
+    }
+}
+
+/// The system's assigner runs `netsh` / `ifconfig`, which takes seconds; it is called from
+/// the supervisor's loop, so the runtime's other tasks are handed over first (T-367).
+struct OffloadedAssigner;
+
+impl tandem_link::iface::AddrAssigner for OffloadedAssigner {
+    fn assign(
+        &self,
+        iface: &tandem_link::iface::NetInterface,
+        ip: std::net::Ipv4Addr,
+    ) -> Result<(), tandem_link::iface::AssignError> {
+        crate::stall::offload("assigning the cable's fallback IP", || {
+            SystemAssigner.assign(iface, ip)
+        })
     }
 }
 
