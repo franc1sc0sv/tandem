@@ -1,3 +1,4 @@
+import type { ConnectionUi } from "../connection";
 // What the UI shows of the desk, already digested for the screens. Filled in by the real agent
 // (`live.ts`, over tandemd's IPC) or by demo mode (`demo.ts`). The screens only read from
 // here: so each state can be drawn and tested without the agent.
@@ -396,6 +397,8 @@ export interface DeskView {
   trouble: Trouble;
   /** Why, in one line (for the trouble state). */
   troubleText: string;
+  /** The link with the other machine as the window and the tray word it (T-371). */
+  connection: ConnectionUi;
   here: Machine;
   machines: Record<Machine, MachineView | null>;
   link: LinkView;

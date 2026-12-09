@@ -92,10 +92,7 @@ mod tests {
     }
 
     fn paired(link: Option<Link>) -> PeerStatus {
-        PeerStatus::Paired {
-            name: "PC".into(),
-            link,
-        }
+        PeerStatus::paired("PC", link)
     }
 
     #[test]

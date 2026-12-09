@@ -32,13 +32,13 @@ pub use files::{
 };
 pub use frame::{FrameDecoder, MAX_FRAME_LEN, decode, decode_hello, encode, encode_frame};
 pub use msg::{
-    AgentToUi, CableReport, Capabilities, Channel, ControlMsg, DeskCapabilities, DragMsg,
-    DragOutcome, DragStatus, FocusMsg, Hello, HubReport, InputCaps, InputLatency, InputPermission,
-    InputStatus, KeyProbeMsg, KeyProbeStatus, Link, LocalNetwork, ModuleId, ModuleInfo,
-    ModuleState, MonitorChannel, MonitorCompat, MonitorCursor, MonitorEvent, MonitorEventKind,
-    MonitorReport, MonitorView, OutputWatch, PairingMsg, PairingStatus, Peer, PeerStatus,
-    PowerCaps, PowerEvent, ProcessInfo, Reply, ScreenRect, SetupInfo, StepOutcome, TxnEvent,
-    UiCommand, UiRequest, UpdateMsg, UpdateStatus,
+    AgentToUi, CableReport, Capabilities, Channel, Connection, ControlMsg, Degraded,
+    DeskCapabilities, Disconnected, DragMsg, DragOutcome, DragStatus, FocusMsg, Hello, HubReport,
+    InputCaps, InputLatency, InputPermission, InputStatus, KeyProbeMsg, KeyProbeStatus, Link,
+    LocalNetwork, ModuleId, ModuleInfo, ModuleState, MonitorChannel, MonitorCompat, MonitorCursor,
+    MonitorEvent, MonitorEventKind, MonitorReport, MonitorView, OutputWatch, PairingMsg,
+    PairingStatus, Peer, PeerStatus, PowerCaps, PowerEvent, ProcessInfo, Reply, ScreenRect,
+    SetupInfo, StepOutcome, TxnEvent, UiCommand, UiRequest, UpdateMsg, UpdateStatus,
 };
 pub use net::{
     Bandwidth, LatencySample, MeasureReport, NetworkNotice, NetworkStatus, PathMetrics, PathState,
@@ -54,7 +54,7 @@ pub use workspace::{BringBackReport, CommitInfo, WorkspaceDown, WorkspaceSpec, W
 /// Protocol version. Bumped on any incompatible change to the messages.
 ///
 /// Only the same version talks: the two agents and the UI ship together.
-pub const PROTOCOL_VERSION: u16 = 50;
+pub const PROTOCOL_VERSION: u16 = 51;
 
 /// Since this version each agent announces its capabilities on connecting (T-084): an
 /// older one does not send them and cannot be spoken to as a peer.
@@ -159,9 +159,10 @@ mod tests {
     /// `WatchOutput`, `wait_ms` in `Output` and the pushed `AgentToUi::Output`) bump to v49.
     /// T-356 (`MonitorChannel::size_mm` and `MonitorView::size_mm`, each monitor's physical size
     /// from its EDID) bumps to v50.
+    /// T-371 (`PeerStatus::Paired::connection`, the smoothed link status the UI shows) bumps to v51.
     #[test]
     fn version_stays_above_the_one_from_t084() {
-        assert_eq!(PROTOCOL_VERSION, 50);
+        assert_eq!(PROTOCOL_VERSION, 51);
         assert_eq!(super::CAPABILITIES_SINCE, 10);
         assert_eq!(super::SIDES_SINCE, 16);
     }

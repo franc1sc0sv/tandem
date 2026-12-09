@@ -9,6 +9,8 @@ export interface Bridge {
   snapshot(): Promise<Snapshot>;
   act(action: Action): Promise<ActionResult>;
   retry(): Promise<void>;
+  /** Reconnects to tandemd and asks for everything again, keeping the scene (T-371). */
+  refresh?(): Promise<void>;
   onSnapshot(cb: (s: Snapshot) => void): Promise<void>;
   onNotice(cb: (n: Notice) => void): Promise<void>;
   /** Live resource samples (only after `watch_resources`). */
@@ -78,6 +80,7 @@ export async function tauriBridge(): Promise<Bridge> {
     snapshot: () => invoke<Snapshot>("agent_snapshot"),
     act: (action) => invoke<ActionResult>("agent_act", { action }),
     retry: () => invoke<void>("agent_retry"),
+    refresh: () => invoke<void>("agent_refresh"),
     onSnapshot: async (cb) => {
       await listen<Snapshot>(SNAPSHOT_EVENT, (e) => cb(e.payload));
     },

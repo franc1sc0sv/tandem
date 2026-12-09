@@ -44,6 +44,7 @@ pub mod capabilities;
 pub mod cli;
 pub mod config;
 pub mod config_edit;
+pub mod connection;
 pub mod daemon;
 pub mod desk_sync;
 pub mod displays;

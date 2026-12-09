@@ -815,10 +815,7 @@ mod tests {
             c.request(UiCommand::GetPeer).await.unwrap(),
             Reply::Peer(tandem_proto::PeerStatus::Unpaired)
         );
-        let paired = tandem_proto::PeerStatus::Paired {
-            name: "PC".into(),
-            link: Some(tandem_proto::Link::Usb4),
-        };
+        let paired = tandem_proto::PeerStatus::paired("PC", Some(tandem_proto::Link::Usb4));
         agent.set_peer_status(paired.clone());
         assert_eq!(c.next_event().await.unwrap(), Some(AgentToUi::Peer(paired)));
     }

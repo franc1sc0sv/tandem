@@ -6,6 +6,7 @@ import { exitSide } from "../arrangement";
 import { formatHash, parseHash, SCREEN_TOPICS } from "../routes";
 import { DEMO_NOW, DemoSource, demoDesk, demoOptions, isDemo } from "./demo";
 import { deskFromSnapshot, layoutFromDesk, LiveSource } from "./live";
+import { AGENT_LOST_MS, LOCAL_HOLD_MS } from "../connection";
 import { SHELL_TOPICS, Store, TOAST_MS, TRAY_TOPICS, topicsFor } from "./store.svelte";
 
 afterEach(() => {
@@ -591,7 +592,10 @@ describe("real source", () => {
     expect(deskFromSnapshot({ kind: "connecting" }).ready).toBe(false);
     expect(deskFromSnapshot({ kind: "unavailable", endpoint: null, reason: "not running" })).toMatchObject({ trouble: "no-agent", troubleText: "not running" });
     expect(deskFromSnapshot(connected({ state: { on: { a: false, b: true } } }))).toMatchObject({ trouble: "peer-off", troubleText: "Workshop is off" });
-    expect(deskFromSnapshot(connected({ peer: { kind: "paired", name: "Workshop", link: null } })).trouble).toBe("link-down");
+    // Only a real loss is "no link"; a raw `link: null` (a blip) is not (T-371).
+    expect(deskFromSnapshot(connected({ peer: { kind: "paired", name: "Workshop", link: null } })).trouble).toBe("none");
+    const lost = deskFromSnapshot(connected({ peer: { kind: "paired", name: "Workshop", link: null, connection: { kind: "disconnected", why: "no_path", secs: 12, reason: null } } }));
+    expect(lost).toMatchObject({ trouble: "link-down", troubleText: "No link with Workshop" });
     const missing = connected();
     if (missing.kind === "connected") missing.input = { ...missing.input, missing: ["accessibility"] };
     expect(deskFromSnapshot(missing).trouble).toBe("permissions");
@@ -609,6 +613,101 @@ describe("real source", () => {
     expect(d.deskName).toBe("Office");
     expect(d.machines.a?.wake).toEqual({ mac: "aa:bb:cc:dd:ee:ff" });
     expect(d.machines.b?.wake).toBeNull();
+  });
+
+  describe("T-371: the local channel with tandemd", () => {
+    const usb4 = (): Snapshot => connected({ peer: { kind: "paired", name: "Workshop", link: "usb4", connection: { kind: "connected", link: "usb4" } } });
+    const gone: Snapshot = { kind: "unavailable", endpoint: null, reason: "tandemd closed the connection without responding" };
+    const live = async () => {
+      let push: ((s: Snapshot) => void) | undefined;
+      const bridge = {
+        snapshot: async () => usb4(),
+        onSnapshot: async (cb: (s: Snapshot) => void) => {
+          push = cb;
+        },
+      } as unknown as Bridge;
+      const store = new Store(new LiveSource(bridge));
+      await store.start();
+      return { store, push: (s: Snapshot) => push?.(s) };
+    };
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("a drop and a reconnection within the grace keep it connected", async () => {
+      vi.useFakeTimers();
+      const { store, push } = await live();
+      expect(store.desk.connection).toMatchObject({ kind: "connected", link: "usb4" });
+      const seen: string[] = [];
+      push(gone);
+      seen.push(store.desk.trouble, store.desk.connection.kind);
+      vi.advanceTimersByTime(LOCAL_HOLD_MS - 500);
+      seen.push(store.desk.trouble, store.desk.connection.kind);
+      push(usb4());
+      seen.push(store.desk.trouble, store.desk.connection.kind);
+      vi.advanceTimersByTime(AGENT_LOST_MS * 2);
+      seen.push(store.desk.trouble, store.desk.connection.kind);
+      expect(seen).toEqual(["none", "connected", "none", "connected", "none", "connected", "none", "connected"]);
+      expect(store.desk.link.kind).toBe("usb4");
+    });
+
+    it("a long loss reads as reconnecting, then as no agent", async () => {
+      vi.useFakeTimers();
+      const { store, push } = await live();
+      push(gone);
+      expect(store.desk.connection.kind).toBe("connected");
+      vi.advanceTimersByTime(LOCAL_HOLD_MS);
+      expect(store.desk.trouble).toBe("none");
+      expect(store.desk.connection).toMatchObject({ kind: "reconnecting", text: "Reconnecting to the agent…" });
+      // The session pushes the same loss again meanwhile: it does not start the count over.
+      push(gone);
+      expect(store.desk.connection.kind).toBe("reconnecting");
+      vi.advanceTimersByTime(AGENT_LOST_MS - LOCAL_HOLD_MS);
+      expect(store.desk.trouble).toBe("no-agent");
+      // It comes back: connected at once.
+      push(usb4());
+      expect(store.desk).toMatchObject({ trouble: "none", connection: { kind: "connected" } });
+    });
+
+    it("becoming visible again asks the session to really refresh", async () => {
+      const refresh = vi.fn(async () => {});
+      const bridge = {
+        snapshot: async () => usb4(),
+        onSnapshot: async () => {},
+        refresh,
+      } as unknown as Bridge;
+      const store = new Store(new LiveSource(bridge));
+      await store.start();
+      expect(refresh).not.toHaveBeenCalled();
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(refresh).toHaveBeenCalledTimes(1);
+    });
+
+    it("an agent that was never there is not held", async () => {
+      let push: ((s: Snapshot) => void) | undefined;
+      const bridge = {
+        snapshot: async () => gone,
+        onSnapshot: async (cb: (s: Snapshot) => void) => {
+          push = cb;
+        },
+      } as unknown as Bridge;
+      const store = new Store(new LiveSource(bridge));
+      await store.start();
+      expect(store.desk.trouble).toBe("no-agent");
+      push?.(gone);
+      expect(store.desk.trouble).toBe("no-agent");
+    });
+
+    it("the agent's held blip and its reconnecting never read as no link", () => {
+      const held = deskFromSnapshot(connected({ peer: { kind: "paired", name: "Workshop", link: null, connection: { kind: "degraded", link: "usb4", why: "unstable" } } }));
+      expect(held).toMatchObject({ trouble: "none", link: { kind: "usb4" }, connection: { kind: "degraded", text: "USB4" } });
+      const retrying = deskFromSnapshot(connected({ peer: { kind: "paired", name: "Workshop", link: null, connection: { kind: "reconnecting" } } }));
+      expect(retrying).toMatchObject({ trouble: "none", connection: { kind: "reconnecting", text: "Reconnecting to Workshop…" } });
+      const asleep = deskFromSnapshot(
+        connected({ peer: { kind: "paired", name: "Workshop", link: null, connection: { kind: "disconnected", why: "peer_off", secs: null, reason: "Workshop stopped answering (asleep?)" } } }),
+      );
+      expect(asleep.connection).toMatchObject({ kind: "disconnected", text: "Workshop stopped answering (asleep?)" });
+    });
   });
 
   it("asks the agent for what it can do and says what it cannot yet", async () => {

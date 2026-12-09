@@ -114,10 +114,7 @@ async fn start(
 }
 
 async fn until_linked(agent: &Agent, name: &str) {
-    let want = PeerStatus::Paired {
-        name: name.into(),
-        link: Some(Link::Usb4),
-    };
+    let want = PeerStatus::paired(name, Some(Link::Usb4));
     let mut rx = agent.subscribe_peer();
     tokio::time::timeout(TIMEOUT, rx.wait_for(|s| *s == want))
         .await
@@ -304,13 +301,7 @@ async fn a_blocked_main_runtime_does_not_delay_the_pings() {
         "the active link changed during the block"
     );
     for (a, name) in [(&mac.daemon.agent, "B"), (&pc.daemon.agent, "A")] {
-        assert_eq!(
-            a.peer_status(),
-            PeerStatus::Paired {
-                name: name.into(),
-                link: Some(Link::Usb4),
-            }
-        );
+        assert_eq!(a.peer_status(), PeerStatus::paired(name, Some(Link::Usb4)));
     }
     pc.stop().await;
     on_mac.spawn(mac.stop()).await.unwrap();

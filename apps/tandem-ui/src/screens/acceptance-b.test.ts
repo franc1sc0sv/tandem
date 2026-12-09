@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Bridge } from "../lib/bridge";
 import { buildCommands } from "../lib/commands";
+import { AGENT_LOST_MS } from "../lib/connection";
 import { STORE_KEY } from "../lib/context";
 import { summaryRows } from "../lib/wizard";
 import type { Action, ActionResult, Snapshot } from "../lib/model";
@@ -116,6 +117,12 @@ describe("T-153: buttons with can() are enabled when the agent connects", () => 
     await open(new LiveSource(b), "#/network");
     expect(screen.getByRole("button", { name: /Measure bandwidth/ })).toBeEnabled();
     await flush(async () => push({ kind: "unavailable", endpoint: null, reason: "no agent" }));
+    // A short drop of the local channel keeps the scene (T-371); a long one disables it.
+    expect(screen.getByRole("button", { name: /Measure bandwidth/ })).toBeEnabled();
+    const later = Date.now() + AGENT_LOST_MS;
+    const now = vi.spyOn(Date, "now").mockReturnValue(later);
+    await flush(async () => push({ kind: "unavailable", endpoint: null, reason: "no agent" }));
+    now.mockRestore();
     expect(screen.getByRole("button", { name: /Measure bandwidth/ })).toBeDisabled();
   });
 

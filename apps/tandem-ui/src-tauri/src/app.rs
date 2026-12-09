@@ -34,6 +34,7 @@ use crate::status;
 use crate::tray::{self, Area, MenuView};
 use crate::update::UpdateView;
 use crate::updater::Updater;
+use crate::wake;
 
 pub const SNAPSHOT_EVENT: &str = "agent-snapshot";
 pub const NOTICE_EVENT: &str = "agent-notice";
@@ -202,6 +203,13 @@ async fn agent_act(
 #[tauri::command]
 fn agent_retry(session: tauri::State<'_, Handle>) {
     session.retry_now();
+}
+
+/// The window became visible again (T-371): the session reconnects and asks for everything,
+/// keeping the scene meanwhile.
+#[tauri::command]
+fn agent_refresh(session: tauri::State<'_, Handle>) {
+    session.refresh();
 }
 
 #[tauri::command]
@@ -659,9 +667,22 @@ fn start_session(app: &AppHandle) -> Handle {
             };
             let (handle, run) = session::start(connect, shown, sink);
             tauri::async_runtime::spawn(run);
+            tauri::async_runtime::spawn(refresh_on_wake(handle.clone()));
             handle
         }
         Err(reason) => session::unavailable(None, reason),
+    }
+}
+
+/// After a sleep (or a long freeze) the session reconnects and asks for everything again,
+/// keeping the scene meanwhile (T-371).
+async fn refresh_on_wake(handle: Handle) {
+    let mut detector = wake::WakeDetector::new(Instant::now(), std::time::SystemTime::now());
+    loop {
+        tokio::time::sleep(wake::TICK).await;
+        if detector.tick(Instant::now(), std::time::SystemTime::now()) {
+            handle.refresh();
+        }
     }
 }
 
@@ -811,6 +832,7 @@ pub fn run() -> Result<(), tauri::Error> {
             agent_snapshot,
             agent_act,
             agent_retry,
+            agent_refresh,
             shortcuts_get,
             shortcuts_set,
             setup_get,

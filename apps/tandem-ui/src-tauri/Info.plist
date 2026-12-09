@@ -6,6 +6,9 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Tandem looks for the PC on the local network and talks to it over an encrypted link.</string>
+	<!-- The menu bar must not be napped into an old state (T-371). -->
+	<key>NSAppSleepDisabled</key>
+	<true/>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_tandem._udp</string>

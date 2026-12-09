@@ -237,6 +237,10 @@ pub fn revive(launchd: &dyn Launchd) -> Result<Revived, String> {
 /// a restart in progress (an update, "Restart agent") leaves nobody listening for a moment.
 pub const REVIVE_AFTER_MISSES: u32 = 3;
 
+/// And for at least this long: the session retries fast after a drop (T-371), and three quick
+/// misses are still an agent restarting.
+pub const REVIVE_AFTER: Duration = Duration::from_secs(4);
+
 /// Decides when the window, finding nobody on the IPC, asks launchd: after
 /// [`REVIVE_AFTER_MISSES`] misses in a row and never more often than [`THROTTLE_SECS`], the
 /// same pace launchd keeps for its own relaunches, so a `tandemd` that dies on start is never
@@ -244,6 +248,8 @@ pub const REVIVE_AFTER_MISSES: u32 = 3;
 #[derive(Debug, Default)]
 pub struct ReviveGate {
     misses: u32,
+    /// The first miss of the current run.
+    since: Option<Instant>,
     last: Option<Instant>,
 }
 
@@ -251,12 +257,15 @@ impl ReviveGate {
     /// Something answered on the IPC: the count starts again (the throttle does not).
     pub fn reached(&mut self) {
         self.misses = 0;
+        self.since = None;
     }
 
     /// One more attempt found nobody listening; `true` if launchd should be asked now.
     pub fn missed(&mut self, now: Instant) -> bool {
         self.misses = self.misses.saturating_add(1);
-        if self.misses < REVIVE_AFTER_MISSES {
+        let since = *self.since.get_or_insert(now);
+        if self.misses < REVIVE_AFTER_MISSES || now.saturating_duration_since(since) < REVIVE_AFTER
+        {
             return false;
         }
         let throttle = Duration::from_secs(THROTTLE_SECS.into());
@@ -935,7 +944,9 @@ mod tests {
         for _ in 1..REVIVE_AFTER_MISSES {
             assert!(!gate.missed(t0));
         }
-        assert!(gate.missed(t0));
+        // Quick misses (the fast retries after a drop) are not enough on their own.
+        assert!(!gate.missed(t0));
+        assert!(gate.missed(t0 + REVIVE_AFTER));
     }
 
     #[test]

@@ -27,7 +27,8 @@
   const a = $derived(desk.machines.a);
   const b = $derived(desk.machines.b);
   const link = $derived(desk.link);
-  const linkName = $derived(link.kind ? LINK_NAME[link.kind] : "No link");
+  // A drop under way reads as reconnecting, never as "No link" (T-371).
+  const linkName = $derived(link.kind ? LINK_NAME[link.kind] : desk.connection.kind === "reconnecting" ? "Reconnecting…" : "No link");
   // Real measurements only; what was not measured yet reads 0, never a dash (T-356).
   const figures = $derived(linkFigures(link));
   const AMBER = "#d9a75a";
