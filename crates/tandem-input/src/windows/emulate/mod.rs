@@ -23,6 +23,12 @@
 //!   injects does not change that. While the focus is here and the cursor is not
 //!   drawn, MouseKeys is turned on ([`InputSink::force_cursor`]): with it Windows counts a
 //!   mouse and draws the cursor. On leaving, the user's setting comes back.
+//! - **Cursor watchdog** (T-372): while the focus is here, every [`CURSOR_CHECK_EVERY`] (also
+//!   without events, through [`Emulator::watch`]) it asks again how the cursor is. Hidden
+//!   while MouseKeys is already on means the trick was undone (the user's shortcut, another
+//!   app): it is applied again. Suppressed (`CURSOR_SUPPRESSED`, Windows hides it after touch
+//!   or pen input until the mouse moves) gets one absolute move as real input. Each is logged
+//!   once per stay.
 
 #[cfg(windows)]
 mod sys;
@@ -198,6 +204,17 @@ fn normalize_axis(p: i32, origin: i32, size: u32) -> i32 {
     n.clamp(0, ABS_SCALE - 1) as i32
 }
 
+/// How Windows has the cursor (`GetCursorInfo`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorState {
+    /// `CURSOR_SHOWING`: drawn.
+    Showing,
+    /// Neither flag: not drawn (no mouse, or someone hid it).
+    Hidden,
+    /// `CURSOR_SUPPRESSED`: hidden after touch or pen input until mouse input arrives.
+    Suppressed,
+}
+
 /// What the emulator needs from the system. On Windows it is [`SendInputSink`].
 pub trait InputSink {
     /// Injects the events in a single call, without interleaving with physical input.
@@ -208,6 +225,14 @@ pub trait InputSink {
     /// Windows is not drawing the cursor (`GetCursorInfo` without `CURSOR_SHOWING`).
     fn cursor_hidden(&self) -> bool {
         false
+    }
+    /// The cursor's state; by default only [`InputSink::cursor_hidden`] is known.
+    fn cursor_state(&self) -> CursorState {
+        if self.cursor_hidden() {
+            CursorState::Hidden
+        } else {
+            CursorState::Showing
+        }
     }
     /// Puts the cursor at `(x, y)` without going through the input hooks (`SetCursorPos`).
     /// `Ok(false)`: it cannot here (the input goes through another desktop); use `send`.
@@ -239,6 +264,10 @@ pub struct Emulator<S: InputSink> {
     checked_at: Option<Instant>,
     /// When a movement last went through `SendInput` ([`INPUT_KEEPALIVE`]).
     sent_input_at: Option<Instant>,
+    /// What the watchdog already logged in this stay (hidden again, suppressed).
+    logged: (bool, bool),
+    /// Times the watchdog had to repair the cursor (tests and logs).
+    repairs: u64,
 }
 
 impl<S: InputSink> Emulator<S> {
@@ -258,6 +287,8 @@ impl<S: InputSink> Emulator<S> {
             forced: false,
             checked_at: None,
             sent_input_at: None,
+            logged: (false, false),
+            repairs: 0,
         })
     }
 
@@ -270,6 +301,7 @@ impl<S: InputSink> Emulator<S> {
     pub fn set_focus_at(&mut self, here: bool, now: Instant) -> Result<(), EmulateError> {
         self.focus = here;
         self.checked_at = None;
+        self.logged = (false, false);
         if here {
             self.check_cursor(now)
         } else if self.forced {
@@ -285,10 +317,25 @@ impl<S: InputSink> Emulator<S> {
         self.forced
     }
 
-    /// With the focus here, turns MouseKeys on if Windows is not drawing the cursor. Once on,
-    /// it stays until the Leave: with it the cursor is always drawn, so it can no longer tell.
+    /// Times the watchdog repaired the cursor (MouseKeys again, or a move for a suppressed one).
+    pub fn cursor_repairs(&self) -> u64 {
+        self.repairs
+    }
+
+    /// The watchdog without an event (the injection thread calls it while idle).
+    pub fn watch(&mut self) -> Result<(), EmulateError> {
+        self.watch_at(Instant::now())
+    }
+
+    pub fn watch_at(&mut self, now: Instant) -> Result<(), EmulateError> {
+        self.check_cursor(now)
+    }
+
+    /// With the focus here, makes sure Windows draws the cursor: MouseKeys the first time it
+    /// is hidden (T-358), again if it is hidden although MouseKeys is on, and one real mouse
+    /// input if it is suppressed. At most once per [`CURSOR_CHECK_EVERY`].
     fn check_cursor(&mut self, now: Instant) -> Result<(), EmulateError> {
-        if !self.focus || self.forced {
+        if !self.focus {
             return Ok(());
         }
         if self
@@ -298,10 +345,46 @@ impl<S: InputSink> Emulator<S> {
             return Ok(());
         }
         self.checked_at = Some(now);
-        if self.sink.cursor_hidden() {
-            self.sink.force_cursor(true)?;
-            self.forced = true;
+        match self.sink.cursor_state() {
+            CursorState::Showing => Ok(()),
+            CursorState::Hidden if !self.forced => {
+                self.sink.force_cursor(true)?;
+                self.forced = true;
+                Ok(())
+            }
+            CursorState::Hidden => {
+                if !self.logged.0 {
+                    self.logged.0 = true;
+                    tracing::warn!(
+                        "the cursor is hidden although MouseKeys was on; applying it again"
+                    );
+                }
+                self.repairs += 1;
+                // `force_cursor(true)` is idempotent while ours is on: off and on again.
+                self.sink.force_cursor(false)?;
+                self.sink.force_cursor(true)
+            }
+            CursorState::Suppressed => {
+                if !self.logged.1 {
+                    self.logged.1 = true;
+                    tracing::info!("the cursor is suppressed (touch or pen); sending mouse input");
+                }
+                self.repairs += 1;
+                self.nudge(now)
+            }
         }
+    }
+
+    /// One absolute move to where the cursor is, as input: only mouse input ends a
+    /// suppressed cursor (`SetCursorPos` does not).
+    fn nudge(&mut self, now: Instant) -> Result<(), EmulateError> {
+        let px = self
+            .last_px
+            .unwrap_or((self.pos.x.floor() as i32, self.pos.y.floor() as i32));
+        let (nx, ny) = self.desktop.normalize(px.0, px.1);
+        let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        self.send(&[WinInput::mouse(nx, ny, 0, flags)])?;
+        self.sent_input_at = Some(now);
         Ok(())
     }
 

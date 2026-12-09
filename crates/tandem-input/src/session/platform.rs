@@ -36,6 +36,10 @@ impl<S: InputSink + Send> Injector for Emulator<S> {
     fn set_focus(&mut self, here: bool) -> Result<(), Self::Error> {
         Emulator::set_focus(self, here)
     }
+
+    fn tick(&mut self) -> Result<(), Self::Error> {
+        self.watch()
+    }
 }
 
 #[cfg(target_os = "macos")]

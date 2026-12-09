@@ -86,6 +86,12 @@ pub trait Injector: Send {
     fn set_focus(&mut self, _here: bool) -> Result<(), Self::Error> {
         Ok(())
     }
+
+    /// Periodic upkeep while there is nothing to inject (about once a second): Windows
+    /// checks that the cursor is still drawn while the focus is here (T-372).
+    fn tick(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 /// Session timings.

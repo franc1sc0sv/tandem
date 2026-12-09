@@ -49,6 +49,10 @@ impl<I: Injector> Injector for Stringly<I> {
     fn set_focus(&mut self, here: bool) -> Result<(), String> {
         self.0.set_focus(here).map_err(|e| e.to_string())
     }
+
+    fn tick(&mut self) -> Result<(), String> {
+        self.0.tick().map_err(|e| e.to_string())
+    }
 }
 
 impl<C: Clipboard> Clipboard for Stringly<C> {
@@ -118,6 +122,10 @@ impl Injector for DynInjector {
 
     fn set_focus(&mut self, here: bool) -> Result<(), String> {
         self.0.set_focus(here)
+    }
+
+    fn tick(&mut self) -> Result<(), String> {
+        self.0.tick()
     }
 }
 

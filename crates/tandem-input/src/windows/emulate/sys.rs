@@ -15,15 +15,18 @@ use ::windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSE_EVENT_FLAGS, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_NUMLOCK,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSORINFO, EDD_GET_DEVICE_INTERFACE_NAME, GetCursorInfo, GetCursorPos,
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SPI_GETMOUSEKEYS, SPI_SETMOUSEKEYS, SPIF_SENDCHANGE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetCursorPos, SystemParametersInfoW,
+    CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, EDD_GET_DEVICE_INTERFACE_NAME, GetCursorInfo,
+    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SPI_GETMOUSEKEYS, SPI_SETMOUSEKEYS, SPIF_SENDCHANGE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursorPos, SystemParametersInfoW,
 };
 use ::windows::core::{BOOL, PCWSTR};
 use tandem_core::DisplayKey;
 
-use super::{Desktop, EmulateError, InputSink, MKF_MOUSEKEYSON, WinInput, forced_mousekeys_flags};
+use super::{
+    CursorState, Desktop, EmulateError, InputSink, MKF_MOUSEKEYSON, WinInput,
+    forced_mousekeys_flags,
+};
 use crate::displays::{Display, windows_edid_key};
 use crate::geometry::Rect;
 
@@ -205,15 +208,19 @@ impl InputSink for SendInputSink {
     }
 
     fn cursor_hidden(&self) -> bool {
+        self.cursor_state() != CursorState::Showing
+    }
+
+    fn cursor_state(&self) -> CursorState {
         let mut info = CURSORINFO {
             cbSize: size_of::<CURSORINFO>() as u32,
             ..Default::default()
         };
         // SAFETY: `info` is an own CURSORINFO with its size filled in.
         if unsafe { GetCursorInfo(&mut info) }.is_err() {
-            return false;
+            return CursorState::Showing;
         }
-        info.flags.0 & CURSOR_SHOWING.0 == 0
+        cursor_state_of(info.flags.0)
     }
 
     fn force_cursor(&mut self, on: bool) -> Result<(), EmulateError> {
@@ -239,6 +246,17 @@ impl InputSink for SendInputSink {
         })?;
         self.saved_mousekeys = Some(user);
         Ok(())
+    }
+}
+
+/// `CURSORINFO::flags` → [`CursorState`]. Suppressed wins: Windows may keep `SHOWING` out.
+fn cursor_state_of(flags: u32) -> CursorState {
+    if flags & CURSOR_SUPPRESSED.0 != 0 {
+        CursorState::Suppressed
+    } else if flags & CURSOR_SHOWING.0 != 0 {
+        CursorState::Showing
+    } else {
+        CursorState::Hidden
     }
 }
 
@@ -431,6 +449,20 @@ mod tests {
         assert_eq!(MKF_MOUSEKEYSON, wm::MKF_MOUSEKEYSON);
         assert_eq!(MKF_AVAILABLE, wm::MKF_AVAILABLE);
         assert_eq!(MKF_REPLACENUMBERS, wm::MKF_REPLACENUMBERS);
+    }
+
+    #[test]
+    fn cursor_flags_become_a_state() {
+        assert_eq!(cursor_state_of(CURSOR_SHOWING.0), CursorState::Showing);
+        assert_eq!(cursor_state_of(0), CursorState::Hidden);
+        assert_eq!(
+            cursor_state_of(CURSOR_SUPPRESSED.0),
+            CursorState::Suppressed
+        );
+        assert_eq!(
+            cursor_state_of(CURSOR_SHOWING.0 | CURSOR_SUPPRESSED.0),
+            CursorState::Suppressed
+        );
     }
 
     /// On the PC with no mouse connected (the hub on the Mac), from WSL with interop:
