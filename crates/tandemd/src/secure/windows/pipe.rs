@@ -137,6 +137,8 @@ pub fn run_helper() -> io::Result<()> {
     // The rescue of the windows the agent cannot move (T-370); after the sink, which makes the
     // process Per-Monitor-V2 like the agent, so both see the same coordinates.
     super::rescue::spawn_rescue(session);
+    // Elevated windows for an unelevated agent (T-372), on the `Default` desktop only.
+    super::user_input::spawn_user_input(session);
     loop {
         if let Err(e) = wait_client(&pipe) {
             tracing::warn!(error = %e, "waiting for the agent failed");

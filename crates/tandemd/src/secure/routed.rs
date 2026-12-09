@@ -24,7 +24,7 @@ use tandem_input::windows::emulate::{
 
 use super::SecureStatus;
 use super::protocol::{PROTOCOL_VERSION, Reply, Request, WireInput, read_frame, write_frame};
-use super::uipi::{Episodes, ForegroundProbe, Verdict};
+use super::uipi::{Episodes, ForegroundProbe, LogGate, Verdict};
 
 /// Time between connection attempts while the helper is missing.
 pub const RECONNECT_EVERY: Duration = Duration::from_secs(2);
@@ -57,9 +57,65 @@ impl ConnectError {
     }
 }
 
+/// What a link to the helper reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// The elevated pipe: every desktop (UAC, sign-in) and Ctrl+Alt+Del.
+    Full,
+    /// The user pipe (T-372): elevated windows on the normal desktop only.
+    DefaultDesktop,
+}
+
 /// One request and its reply.
 pub trait HelperLink: Send {
     fn call(&mut self, request: &Request) -> io::Result<Reply>;
+
+    fn scope(&self) -> Scope {
+        Scope::Full
+    }
+}
+
+/// A link to the user pipe ([`super::user_input`]).
+pub struct UserLink(pub Box<dyn HelperLink>);
+
+impl HelperLink for UserLink {
+    fn call(&mut self, request: &Request) -> io::Result<Reply> {
+        self.0.call(request)
+    }
+
+    fn scope(&self) -> Scope {
+        Scope::DefaultDesktop
+    }
+}
+
+/// The elevated pipe first; when it refuses this agent (not elevated), the user pipe of
+/// T-372, so elevated windows keep getting the input.
+pub struct FallbackConnector {
+    elevated: Box<dyn HelperConnector>,
+    user: Box<dyn HelperConnector>,
+}
+
+impl FallbackConnector {
+    pub fn new(elevated: Box<dyn HelperConnector>, user: Box<dyn HelperConnector>) -> Self {
+        FallbackConnector { elevated, user }
+    }
+}
+
+impl HelperConnector for FallbackConnector {
+    fn connect(&mut self) -> Result<Box<dyn HelperLink>, ConnectError> {
+        match self.elevated.connect() {
+            Err(ConnectError::NoAccess) => match self.user.connect() {
+                Ok(link) => Ok(Box::new(UserLink(link))),
+                Err(e) => {
+                    // The helper is up (it refused us) but has no user pipe: a service from
+                    // before T-372, or its pipe failed. The status stays "not elevated".
+                    tracing::debug!(error = %e, "the helper's user input pipe is not reachable");
+                    Err(ConnectError::NoAccess)
+                }
+            },
+            other => other,
+        }
+    }
 }
 
 /// Opens links to this session's helper.
@@ -148,6 +204,12 @@ pub struct RoutedSink<L: InputSink> {
     status: SecureStatus,
     /// UIPI failures without a helper (T-363): logged once per episode.
     episodes: Episodes,
+    /// Which starts and ends of those episodes reach the log (T-372).
+    log_gate: LogGate,
+    /// Lines logged: (pauses, resumes).
+    logged: (u64, u64),
+    /// The user pipe refuses the batches: a protected desktop has the input.
+    off_default: bool,
     foreground: Option<Box<dyn ForegroundProbe>>,
     /// Where status changes go: the process-wide value the module reads.
     report: fn(SecureStatus),
@@ -163,6 +225,9 @@ impl<L: InputSink> RoutedSink<L> {
             chord: SasChord::default(),
             status: SecureStatus::Unknown,
             episodes: Episodes::default(),
+            log_gate: LogGate::default(),
+            logged: (0, 0),
+            off_default: false,
             foreground: None,
             report: super::report_status,
         }
@@ -180,6 +245,11 @@ impl<L: InputSink> RoutedSink<L> {
         self.episodes.count()
     }
 
+    /// Pause and resume lines logged so far.
+    pub fn logged_transitions(&self) -> (u64, u64) {
+        self.logged
+    }
+
     /// A local injection (`op`) failed with `error`. Outside an episode the helper is tried
     /// right away (a service installed a moment ago is used at once). `Ok(())`: the failure
     /// is UIPI and already accounted for; `Err`: report it.
@@ -195,20 +265,27 @@ impl<L: InputSink> RoutedSink<L> {
         match self.episodes.failure(now, probe) {
             Verdict::Other => Err(error),
             Verdict::Started { process } => {
-                tracing::warn!(
-                    %process, %op, %error,
-                    "an elevated window has the foreground and the protected screens service is not reachable; \
-                     injection is paused until it changes (counting the lost events)"
-                );
+                if let Some(unlogged) = self.log_gate.pause(now) {
+                    self.logged.0 += 1;
+                    tracing::warn!(
+                        %process, %op, %error, status = ?self.status, unlogged,
+                        "an elevated window has the foreground and the helper of the protected \
+                         screens service is not reachable; injection is paused until it changes \
+                         (counting the lost events; more pauses within 30 s are not logged)"
+                    );
+                }
                 Ok(())
             }
             Verdict::Ongoing => Ok(()),
         }
     }
 
-    fn recovered(&mut self) {
-        if let Some((process, lost)) = self.episodes.recovered() {
-            tracing::info!(%process, lost, "injection works again");
+    fn recovered(&mut self, now: Instant) {
+        if let Some((process, lost)) = self.episodes.recovered()
+            && let Some(unlogged) = self.log_gate.resume(now)
+        {
+            self.logged.1 += 1;
+            tracing::info!(%process, lost, unlogged, "injection works again");
         }
     }
 
@@ -261,8 +338,12 @@ impl<L: InputSink> RoutedSink<L> {
             protocol: PROTOCOL_VERSION,
         }) {
             Ok(Reply::Ok) => {
+                let status = match link.scope() {
+                    Scope::Full => SecureStatus::Connected,
+                    Scope::DefaultDesktop => SecureStatus::ElevatedWindowsOnly,
+                };
                 self.link = Some(link);
-                self.set_status(SecureStatus::Connected);
+                self.set_status(status);
             }
             Ok(Reply::Version { protocol }) => {
                 tracing::warn!(
@@ -302,11 +383,12 @@ impl<L: InputSink> RoutedSink<L> {
     /// [`InputSink::send`] at the instant `now`.
     pub fn send_at(&mut self, inputs: &[WinInput], now: Instant) -> Result<(), EmulateError> {
         self.ensure_link(now);
-        let split = if self.link.is_some() {
+        let full = self.link.as_ref().is_some_and(|l| l.scope() == Scope::Full);
+        let split = if full {
             self.chord.split(inputs)
         } else {
-            // Without a helper there is nobody to send the SAS: the keys go out as they are,
-            // but the modifiers are still followed for when it comes back.
+            // Without the elevated helper there is nobody to send the SAS: the keys go out as
+            // they are, but the modifiers are still followed for when it comes back.
             self.chord.split(inputs);
             Split {
                 inputs: inputs.to_vec(),
@@ -319,13 +401,7 @@ impl<L: InputSink> RoutedSink<L> {
             // `send_local` ends the UIPI episode itself: an `Ok` from it can also be a failure
             // already counted in the episode.
             result = match self.call(&Request::Inject(wire)) {
-                Some(reply) => {
-                    let r = reply_to_result(reply, split.inputs.len());
-                    if r.is_ok() {
-                        self.recovered();
-                    }
-                    r
-                }
+                Some(reply) => self.helper_result(reply, split.inputs.len(), now),
                 None => self.send_local(&split.inputs, now),
             };
         }
@@ -345,21 +421,61 @@ impl<L: InputSink> RoutedSink<L> {
     /// through a helper that may have appeared.
     fn send_local(&mut self, inputs: &[WinInput], now: Instant) -> Result<(), EmulateError> {
         let Err(error) = self.local.send(inputs) else {
-            self.recovered();
+            self.recovered(now);
             return Ok(());
         };
         self.retry_helper_now(now);
         if self.link.is_some() {
             let wire = inputs.iter().map(WireInput::from).collect();
             if let Some(reply) = self.call(&Request::Inject(wire)) {
-                let r = reply_to_result(reply, inputs.len());
-                if r.is_ok() {
-                    self.recovered();
-                }
-                return r;
+                return self.helper_result(reply, inputs.len(), now);
             }
         }
         self.local_failed("SendInput", error, now)
+    }
+}
+
+impl<L: InputSink> RoutedSink<L> {
+    /// What the helper answered to a batch. Through the user pipe, a batch refused because
+    /// another desktop has the input (a UAC prompt, the lock screen) is a quiet pause like the
+    /// UIPI ones: those desktops need the elevated agent, and an error per event would bury
+    /// the log.
+    fn helper_result(
+        &mut self,
+        reply: Reply,
+        expected: usize,
+        now: Instant,
+    ) -> Result<(), EmulateError> {
+        let user = self
+            .link
+            .as_ref()
+            .is_some_and(|l| l.scope() == Scope::DefaultDesktop);
+        if user && let Reply::Blocked { sent: 0, .. } = reply {
+            if !self.off_default {
+                self.off_default = true;
+                if let Some(unlogged) = self.log_gate.pause(now) {
+                    self.logged.0 += 1;
+                    tracing::warn!(
+                        unlogged,
+                        "the input is on a protected screen (UAC prompt, lock screen), which \
+                         needs the agent elevated; its events are dropped until it closes"
+                    );
+                }
+            }
+            return Ok(());
+        }
+        let r = reply_to_result(reply, expected);
+        if r.is_ok() {
+            if self.off_default {
+                self.off_default = false;
+                if let Some(unlogged) = self.log_gate.resume(now) {
+                    self.logged.1 += 1;
+                    tracing::info!(unlogged, "the input is back on the normal desktop");
+                }
+            }
+            self.recovered(now);
+        }
+        r
     }
 }
 
@@ -402,7 +518,7 @@ impl<L: InputSink> InputSink for RoutedSink<L> {
         let now = Instant::now();
         match self.local.set_cursor_pos(x, y) {
             Ok(moved) => {
-                self.recovered();
+                self.recovered(now);
                 Ok(moved)
             }
             Err(error) => {
@@ -429,7 +545,7 @@ impl<L: InputSink> InputSink for RoutedSink<L> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, mpsc};
 
     use tandem_input::windows::TANDEM_EXTRA_INFO;
 
@@ -867,6 +983,191 @@ mod tests {
         assert_eq!(sent, Request::Sas);
         // No more replies: the helper closed.
         assert!(link.call(&Request::Sas).is_err());
+    }
+
+    /// The helper's user pipe (T-372) on a thread of its own, with the real server: what
+    /// reaches its `SendInput`, and which desktop has the input.
+    struct UserPipe {
+        injected: Arc<Mutex<Vec<WinInput>>>,
+        desktop: Arc<Mutex<String>>,
+        connects: Arc<Mutex<usize>>,
+        requests: mpsc::Sender<(Request, mpsc::Sender<Reply>)>,
+    }
+
+    struct Recorder(Arc<Mutex<Vec<WinInput>>>);
+
+    impl InputSink for Recorder {
+        fn send(&mut self, inputs: &[WinInput]) -> Result<(), EmulateError> {
+            self.0.lock().unwrap().extend_from_slice(inputs);
+            Ok(())
+        }
+        fn desktop(&self) -> Result<Desktop, EmulateError> {
+            Ok(one_screen())
+        }
+        fn cursor_pos(&self) -> Option<(i32, i32)> {
+            None
+        }
+    }
+
+    impl UserPipe {
+        fn start() -> Self {
+            let injected = Arc::new(Mutex::new(Vec::new()));
+            let desktop = Arc::new(Mutex::new("Default".to_owned()));
+            let (tx, rx) = mpsc::channel::<(Request, mpsc::Sender<Reply>)>();
+            let (inj, desk) = (injected.clone(), desktop.clone());
+            std::thread::spawn(move || {
+                let mut server = crate::secure::user_input::UserInputServer::new(
+                    Recorder(inj),
+                    Box::new(move || Ok(desk.lock().unwrap().clone())),
+                );
+                while let Ok((req, reply)) = rx.recv() {
+                    let _ = reply.send(server.handle(req, Instant::now()));
+                }
+            });
+            UserPipe {
+                injected,
+                desktop,
+                connects: Arc::new(Mutex::new(0)),
+                requests: tx,
+            }
+        }
+
+        fn connector(&self) -> Box<dyn HelperConnector> {
+            Box::new(UserConnector {
+                requests: self.requests.clone(),
+                connects: self.connects.clone(),
+            })
+        }
+    }
+
+    struct UserConnector {
+        requests: mpsc::Sender<(Request, mpsc::Sender<Reply>)>,
+        connects: Arc<Mutex<usize>>,
+    }
+
+    struct ChannelLink(mpsc::Sender<(Request, mpsc::Sender<Reply>)>);
+
+    impl HelperLink for ChannelLink {
+        fn call(&mut self, request: &Request) -> io::Result<Reply> {
+            let (tx, rx) = mpsc::channel();
+            self.0
+                .send((request.clone(), tx))
+                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+            rx.recv()
+                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    impl HelperConnector for UserConnector {
+        fn connect(&mut self) -> Result<Box<dyn HelperLink>, ConnectError> {
+            *self.connects.lock().unwrap() += 1;
+            Ok(Box::new(ChannelLink(self.requests.clone())))
+        }
+    }
+
+    /// The real install (T-372): the agent is not elevated, so the elevated pipe refuses it,
+    /// and Task Manager has the foreground, so its own `SendInput` fails. The input goes
+    /// through the user pipe and never pauses.
+    fn unelevated_with_user_pipe() -> (RoutedSink<Local>, Arc<Mutex<Seen>>, UserPipe) {
+        let seen = Arc::new(Mutex::new(Seen {
+            fail_local: true,
+            ..Seen::default()
+        }));
+        let elevated = Fake {
+            seen: seen.clone(),
+            mode: Arc::new(Mutex::new(Mode::Denied)),
+        };
+        let pipe = UserPipe::start();
+        let s = RoutedSink::new(
+            Local(seen.clone()),
+            Box::new(FallbackConnector::new(Box::new(elevated), pipe.connector())),
+        )
+        .with_reporter(|_| {})
+        .with_foreground(Box::new(crate::secure::uipi::tests::Fake::elevated(
+            "Taskmgr.exe",
+        )));
+        (s, seen, pipe)
+    }
+
+    #[test]
+    fn an_unelevated_agent_keeps_injecting_over_an_elevated_window() {
+        let _g = crate::secure::uipi::tests::GLOBAL
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut s, seen, pipe) = unelevated_with_user_pipe();
+        let t = Instant::now();
+        for i in 0..100 {
+            s.send_at(&[mouse()], t + Duration::from_millis(i)).unwrap();
+        }
+        assert_eq!(s.status(), SecureStatus::ElevatedWindowsOnly);
+        assert_eq!(pipe.injected.lock().unwrap().len(), 100);
+        assert!(seen.lock().unwrap().local.is_empty());
+        assert_eq!(s.blocked_events(), 0, "no pause");
+        assert_eq!(s.logged_transitions(), (0, 0));
+        assert_eq!(*pipe.connects.lock().unwrap(), 1);
+        // The cursor moves as input too: SetCursorPos would hit UIPI.
+        assert!(!s.set_cursor_pos(10, 10).unwrap());
+    }
+
+    #[test]
+    fn ctrl_alt_delete_is_never_asked_of_the_user_pipe() {
+        let (mut s, _seen, pipe) = unelevated_with_user_pipe();
+        let t = Instant::now();
+        for i in [
+            key(SC_CTRL, false, true),
+            key(SC_ALT, false, true),
+            key(SC_DELETE, true, true),
+            key(SC_DELETE, true, false),
+        ] {
+            s.send_at(&[i], t).unwrap();
+        }
+        // The keys go out as keys (Windows ignores an injected Ctrl+Alt+Del); no SAS request,
+        // which the user pipe would refuse anyway.
+        assert_eq!(pipe.injected.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_protected_screen_on_the_user_pipe_is_one_quiet_pause() {
+        // Fewer than the rate limit's burst: the fake helper sees real time.
+        let (mut s, _seen, pipe) = unelevated_with_user_pipe();
+        let t = Instant::now();
+        s.send_at(&[mouse()], t).unwrap();
+        *pipe.desktop.lock().unwrap() = "Winlogon".into();
+        for i in 1..300 {
+            s.send_at(&[mouse()], t + Duration::from_millis(i)).unwrap();
+        }
+        assert_eq!(
+            pipe.injected.lock().unwrap().len(),
+            1,
+            "nothing on Winlogon"
+        );
+        *pipe.desktop.lock().unwrap() = "Default".into();
+        s.send_at(&[mouse()], t + Duration::from_secs(2)).unwrap();
+        assert_eq!(pipe.injected.lock().unwrap().len(), 2);
+        assert_eq!(s.logged_transitions(), (1, 1));
+    }
+
+    /// The log of the real PC (T-372): every other event failed under UIPI, each failure
+    /// opened an episode and the next success closed it, 3,882 pairs of lines in two minutes.
+    #[test]
+    fn a_flapping_pause_logs_once_per_kind_per_period() {
+        let _g = crate::secure::uipi::tests::GLOBAL
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut s, seen, _) = uipi_sink(Mode::Missing, "HYP.exe");
+        let t = Instant::now();
+        for i in 0..3882u64 {
+            let at = t + Duration::from_millis(i * 31);
+            seen.lock().unwrap().fail_local = true;
+            s.send_at(&[mouse()], at).unwrap();
+            seen.lock().unwrap().fail_local = false;
+            s.send_at(&[mouse()], at + Duration::from_millis(1))
+                .unwrap();
+        }
+        let (pauses, resumes) = s.logged_transitions();
+        // ~120 s: one line of each kind per 30 s period.
+        assert!((1..=5).contains(&pauses), "{pauses}");
+        assert!((1..=5).contains(&resumes), "{resumes}");
     }
 
     proptest::proptest! {

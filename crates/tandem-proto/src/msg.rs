@@ -360,6 +360,10 @@ impl ModuleId {
     ];
 }
 
+/// How the Windows `SecureDesktop` module's reason starts when elevated windows get no input
+/// at all (T-372): the tray looks for it to warn. Text only, the wire does not change.
+pub const NO_ELEVATED_INPUT: &str = "Input over elevated windows is unavailable";
+
 /// What state a module is in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModuleState {

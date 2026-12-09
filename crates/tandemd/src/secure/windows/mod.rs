@@ -19,6 +19,7 @@ mod manager;
 mod pipe;
 mod rescue;
 mod scm;
+mod user_input;
 
 pub use desktop::WinDesktops;
 pub use foreground::WinForeground;
@@ -26,6 +27,7 @@ pub use manager::{install_service, service_state, uninstall_service};
 pub use pipe::{PipeConnector, run_helper};
 pub use rescue::{HiddenPipe, spawn_rescue};
 pub use scm::run_service;
+pub use user_input::UserPipeConnector;
 
 /// A kernel handle closed on drop.
 pub(crate) struct Owned(pub HANDLE);

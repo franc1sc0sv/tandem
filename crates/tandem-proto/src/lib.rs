@@ -36,9 +36,9 @@ pub use msg::{
     DeskCapabilities, Disconnected, DragMsg, DragOutcome, DragStatus, FocusMsg, Hello, HubReport,
     InputCaps, InputLatency, InputPermission, InputStatus, KeyProbeMsg, KeyProbeStatus, Link,
     LocalNetwork, ModuleId, ModuleInfo, ModuleState, MonitorChannel, MonitorCompat, MonitorCursor,
-    MonitorEvent, MonitorEventKind, MonitorReport, MonitorView, OutputWatch, PairingMsg,
-    PairingStatus, Peer, PeerStatus, PowerCaps, PowerEvent, ProcessInfo, Reply, ScreenRect,
-    SetupInfo, StepOutcome, TxnEvent, UiCommand, UiRequest, UpdateMsg, UpdateStatus,
+    MonitorEvent, MonitorEventKind, MonitorReport, MonitorView, NO_ELEVATED_INPUT, OutputWatch,
+    PairingMsg, PairingStatus, Peer, PeerStatus, PowerCaps, PowerEvent, ProcessInfo, Reply,
+    ScreenRect, SetupInfo, StepOutcome, TxnEvent, UiCommand, UiRequest, UpdateMsg, UpdateStatus,
 };
 pub use net::{
     Bandwidth, LatencySample, MeasureReport, NetworkNotice, NetworkStatus, PathMetrics, PathState,

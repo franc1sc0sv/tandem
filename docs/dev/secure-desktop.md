@@ -53,8 +53,9 @@ windows. Tandem solves it with a small SYSTEM service. Code: `crates/tandemd/src
   (`supervisor::helper_token`, tested with a double and on the Windows CI).
 - The pipe carries keystrokes and can click "Yes" on a UAC prompt. Its DACL allows only SYSTEM
   and Administrators, with a high-integrity label: an unelevated process (whose Administrators
-  group is deny-only) cannot open it. So the agent must run elevated, which is what the
-  scheduled task of T-104 does when Tandem is installed under Program Files.
+  group is deny-only) cannot open it. So the secure desktop needs the agent elevated, which is
+  what the scheduled task of T-104 does when Tandem is installed under Program Files. Elevated
+  windows on the normal desktop do not (T-372, below).
 - The helper creates the pipe with `FILE_FLAG_FIRST_PIPE_INSTANCE`; if someone squats the name
   first, the helper fails instead of sharing it. The agent opens the pipe at identification
   level (the server cannot impersonate it) and only talks to a server process that runs as
@@ -88,6 +89,40 @@ each set): a watchdog cancels the blocking read of a client that stays, and only
 it saw overdue (a generation counter); a late cancel that hits the wait for the next client is
 retried at once. The watchdog does not cover a thread stuck outside synchronous I/O; the pipe
 thread only reads, writes and stores the set. The agent waits at most 2 s for the helper.
+
+### Elevated windows with an unelevated agent (T-372)
+
+On the real PC an update left the per-user agent (`%LOCALAPPDATA%`, HKCU `Run`) unelevated. The
+elevated pipe refused it, so with an elevated window in the foreground UIPI stopped every event,
+the cursor vanished and the log got 3,882 pause/resume pairs in two minutes. The helper now
+serves a second input pipe, `\\.\pipe\tandem-secure-user-<session>` (`secure::user_input`,
+`secure::windows::user_input`):
+
+- the same hardening as the hidden-screens pipe: DACL for SYSTEM and the session's user, medium
+  integrity label, first-instance flag, same-session check, hello within 3 s (then the client
+  keeps the pipe: the agent holds one link), and the agent checks that the server is LocalSystem;
+- only `Inject` batches after the hello: `Sas` is refused, anything that is not a valid frame
+  ends the connection, at most 64 records per batch, only keyboard and mouse flags `SendInput`
+  documents, and a token bucket of 5,000 records per second with bursts of 500 (a 1000 Hz mouse
+  uses a fifth);
+- only the `Default` desktop: the serving thread is attached to it for good, so its `SendInput`
+  cannot reach `Winlogon` or the screen saver, and a batch is refused (`Blocked`) while another
+  desktop has the input.
+
+The agent tries the elevated pipe first and, when it is refused, the user pipe
+(`FallbackConnector`). Through the user pipe the status is `ElevatedWindowsOnly`: the module says
+elevated windows work and UAC prompts, the lock screen and Ctrl+Alt+Del need the elevated
+agent; Ctrl+Alt+Del goes out as keys (Windows ignores it); a batch refused because a protected
+screen has the input is a quiet pause. The trade-off (a same-user process can now drive that
+user's elevated windows, never the secure desktop) is in DECISIONS 2026-12-09.
+
+Logs: the start and the end of a pause (UIPI without a helper, or a protected screen through the
+user pipe) are logged at most once per kind every 30 s, with `unlogged` counting the ones kept
+quiet. When elevated windows get no input at all, the module's reason starts with "Input over
+elevated windows is unavailable" and the tray menu adds "no input over admin windows".
+
+A service installed before T-372 has no user pipe: the agent keeps the old behavior and the
+module asks to install the service again from the setup.
 
 ## Limits
 
