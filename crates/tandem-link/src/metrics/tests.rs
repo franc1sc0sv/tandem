@@ -34,6 +34,7 @@ fn status(kind: LinkKind, rtt_ms: Option<u64>) -> LinkStatus {
         kind,
         addr: SocketAddr::from(([127, 0, 0, 1], 1)),
         rtt: rtt_ms.map(Duration::from_millis),
+        suspect: false,
     }
 }
 
@@ -71,6 +72,29 @@ fn the_states_follow_the_manager() {
     assert_eq!(s.path(Link::Wifi).and_then(|p| p.rtt_us), Some(4000));
     assert_eq!(s.path(Link::Usb4).map(|p| p.input_target_us), Some(4000));
     assert_eq!(s.path(Link::Wifi).map(|p| p.input_target_us), Some(20_000));
+}
+
+/// T-365: a suspect link keeps its connection, but only the active one still shows carrying.
+#[test]
+fn a_suspect_backup_shows_down_and_a_suspect_active_one_primary() {
+    use PathState::*;
+    let mut m = NetMetrics::default();
+    let suspect = |kind| LinkStatus {
+        suspect: true,
+        ..status(kind, Some(3))
+    };
+    let links = [
+        suspect(LinkKind::Usb4),
+        status(LinkKind::Ethernet, None),
+        status(LinkKind::Wifi, Some(4)),
+    ];
+    m.observe(&links, Some(LinkKind::Wifi));
+    assert_eq!(states(&m), [Unplugged, Unplugged, Primary]);
+    m.observe(&[status(LinkKind::Usb4, Some(1))], Some(LinkKind::Usb4));
+    m.observe(&links, Some(LinkKind::Wifi));
+    assert_eq!(states(&m), [Down, Unplugged, Primary]);
+    m.observe(&[suspect(LinkKind::Usb4)], Some(LinkKind::Usb4));
+    assert_eq!(states(&m)[0], Primary);
 }
 
 #[test]

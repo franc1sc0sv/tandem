@@ -60,7 +60,12 @@ async fn power_the_pc_on_and_off() {
         "{:?}",
         d.world.calls()
     );
-    // Without the PC no link with its agent remains.
+    // Without the PC no link with its agent remains: a silent link is only dead after
+    // `dead_after` (T-365), the same as a stall the PC would come back from.
+    tokio::time::sleep(
+        tandem_link::manager::HealthConfig::default().dead_after + Duration::from_secs(2),
+    )
+    .await;
     assert_eq!(d.active_link(Machine::A), None);
     assert!(d.world.violations().is_empty());
 }

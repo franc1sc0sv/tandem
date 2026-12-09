@@ -723,6 +723,7 @@ mod tests {
                     kind,
                     addr: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
                     rtt: up.contains(&kind).then_some(Duration::from_millis(1)),
+                    suspect: false,
                 })
                 .collect(),
             handles: up.iter().map(|k| (*k, ())).collect(),

@@ -1015,7 +1015,9 @@ async fn supervise(
                 }
                 _ => {}
             }
-            let up = active.is_some();
+            // The peer counts as seen while some link answers on time: a suspect link keeps
+            // the connection and the active path (T-365), but it is not proof the other is on.
+            let up = links.as_ref().is_some_and(|l| l.borrow().answering());
             reachable.send_if_modified(|r| {
                 let changed = *r != up;
                 *r = up;
@@ -1665,6 +1667,7 @@ mod tests {
             kind,
             addr: addr.parse().unwrap(),
             rtt: None,
+            suspect: false,
         }
     }
 

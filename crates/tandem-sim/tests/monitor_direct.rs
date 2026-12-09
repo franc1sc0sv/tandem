@@ -247,7 +247,9 @@ async fn a_reply_meant_for_the_other_host_is_never_shown() {
             }
         }
     });
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    // Wi-Fi has no interface to go away: it is only dead after `dead_after` (T-365), and the
+    // Mac takes the PC as off `peer_lost_after` after its last answer, so the window is short.
+    tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(sim.crossed_left(Machine::A) < u32::MAX, "replies did cross");
     assert!(gets(&ops_of(&sim, Machine::A)).contains(&VCP_INPUT));
     sim.cross_replies(Machine::A, 0, None);

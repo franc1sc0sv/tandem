@@ -28,8 +28,12 @@ pub struct LinkEvent {
 pub struct LinkStatus {
     pub kind: LinkKind,
     pub addr: SocketAddr,
-    /// Round trip of the last ping; `None` if the link is down.
+    /// Round trip of the last ping that answered; `None` if the link is dead (its
+    /// connection was closed). A suspect link keeps its last round trip.
     pub rtt: Option<Duration>,
+    /// Its ping is late (T-365): the connection is still open and pinged, but input does
+    /// not go over it while a healthy link exists. It clears with the next Pong.
+    pub suspect: bool,
 }
 
 pub(crate) struct LinkTable<H> {
@@ -68,6 +72,9 @@ struct Slot<H> {
     up_since: Option<Instant>,
     /// Last good ping.
     last_ok: Option<Instant>,
+    /// Its ping is late but the connection is still open (T-365): it is only left for a
+    /// healthy link, and it is dead only after the manager's `dead_after`.
+    suspect: bool,
     /// It dropped at some point after having been healthy: since then, to
     /// go back to it one has to wait `settle`.
     dropped: bool,
@@ -113,6 +120,7 @@ impl<H> LinkTable<H> {
                 up: None,
                 up_since: None,
                 last_ok: None,
+                suspect: false,
                 dropped: false,
                 next_addr: None,
             };
@@ -156,6 +164,7 @@ impl<H> LinkTable<H> {
                 up: None,
                 up_since: None,
                 last_ok: None,
+                suspect: false,
                 dropped,
                 next_addr: None,
             },
@@ -217,7 +226,8 @@ impl<H> LinkTable<H> {
             (Some(_), None) => {
                 slot.up_since = None;
                 slot.dropped = true;
-                dropped = true;
+                // Being suspect already counted this drop.
+                dropped = !slot.suspect;
             }
             _ => {}
         }
@@ -225,6 +235,7 @@ impl<H> LinkTable<H> {
             slot.last_ok = Some(now);
         }
         slot.up = up;
+        slot.suspect = false;
         if dropped {
             self.note_drop(kind, now);
         }
@@ -232,14 +243,46 @@ impl<H> LinkTable<H> {
     }
 
     /// A backup's ping is late: it stays healthy, but its streak of good pings starts over,
-    /// so the manager does not move to it until it answers steadily for `settle` again.
-    pub(crate) fn stalled(&mut self, kind: LinkKind) {
+    /// so the manager does not move to it until it answers steadily for `settle` again. A
+    /// link already waiting out its hysteresis counts it as one more drop (T-364): a cable
+    /// that keeps going silent for a moment, while its connection survives, must not be
+    /// gone back to just because some pings land between its silences.
+    pub(crate) fn stalled(&mut self, kind: LinkKind, now: Instant) {
+        let Some(slot) = self.links.get_mut(&kind) else {
+            return;
+        };
+        if slot.up.is_none() || slot.suspect {
+            return;
+        }
+        let again = slot.dropped && slot.up_since.is_some();
+        slot.up_since = None;
+        slot.dropped = true;
+        if again {
+            self.note_drop(kind, now);
+        }
+    }
+
+    /// A link's ping went past its windows without the Pong (T-365). Its connection stays
+    /// open and keeps being pinged; if it is the active one and a healthy link answers
+    /// steadily, input moves there (even with a transaction in progress, as with a drop).
+    /// With nowhere to go it stays the active one. It counts as a drop for the hysteresis
+    /// of coming back to it (T-364).
+    pub(crate) fn suspect(
+        &mut self,
+        kind: LinkKind,
+        now: Instant,
+        held: bool,
+    ) -> Option<LinkEvent> {
         if let Some(slot) = self.links.get_mut(&kind)
             && slot.up.is_some()
+            && !slot.suspect
         {
+            slot.suspect = true;
             slot.up_since = None;
             slot.dropped = true;
+            self.note_drop(kind, now);
         }
+        self.reevaluate(now, held)
     }
 
     /// Chooses the active one again without a new ping (for example, when a
@@ -252,7 +295,7 @@ impl<H> LinkTable<H> {
         let took = self
             .active
             .and_then(|k| self.links.get(&k))
-            .filter(|s| s.up.is_none())
+            .filter(|s| s.up.is_none() || s.suspect)
             .and_then(|s| s.last_ok)
             .map(|t| now.saturating_duration_since(t));
         let event = LinkEvent {
@@ -301,26 +344,30 @@ impl<H> LinkTable<H> {
             .iter()
             .find(|(k, s)| s.settled(now, self.settle_for(**k, now)))
             .map(|(k, _)| *k);
+        // A link answering without a late ping in its current streak.
+        let steady = || {
+            self.links
+                .iter()
+                .find(|(_, s)| s.up.is_some() && s.up_since.is_some())
+                .map(|(k, _)| *k)
+        };
+        let suspect = |k: LinkKind| self.links.get(&k).is_some_and(|s| s.suspect);
         match active {
+            // A suspect active link is left only for one that answers steadily: with
+            // nowhere better to go, input stays on it and its connection is kept.
+            Some(a) if suspect(a) => Some(settled.or_else(steady).unwrap_or(a)),
             Some(a) if held => Some(a),
             Some(a) => Some(settled.filter(|b| *b < a).unwrap_or(a)),
-            // Without a healthy active one: the best stable one and, if none, any healthy one;
-            // better a flickering link than none.
-            None => settled.or_else(|| {
+            // Without a live active one: the best stable one, a healthy one and, if none,
+            // a suspect one; better a flickering link than none.
+            None => settled.or_else(steady).or_else(|| {
                 self.links
                     .iter()
-                    .find(|(_, s)| s.up.is_some())
+                    .find(|(_, s)| s.up.is_some() && !s.suspect)
+                    .or_else(|| self.links.iter().find(|(_, s)| s.up.is_some()))
                     .map(|(k, _)| *k)
             }),
         }
-    }
-
-    /// Some link other than `active` is healthy and answering steadily (its ping is not
-    /// stalled): the active one can be dropped early, since there is somewhere to go.
-    pub(crate) fn steady_backup(&self, active: Option<LinkKind>) -> bool {
-        self.links
-            .iter()
-            .any(|(k, s)| Some(*k) != active && s.up.is_some() && s.up_since.is_some())
     }
 
     pub(crate) fn active(&self) -> Option<(LinkKind, &H)> {
@@ -348,6 +395,9 @@ impl<H> LinkTable<H> {
                 kind: *kind,
                 addr: s.addr,
                 rtt: s.up.as_ref().map(|(_, rtt)| *rtt),
+                // A late ping shows: also a backup whose Pong is past the windows but not
+                // yet past its patience (its streak was reset, `up_since` is empty).
+                suspect: s.suspect || (s.up.is_some() && s.up_since.is_none()),
             })
             .collect()
     }
@@ -694,6 +744,60 @@ mod tests {
         assert_eq!(s[1].rtt, Some(Duration::from_millis(3)));
         assert_eq!(s[0].rtt, None);
         assert_eq!(s[2].addr.port(), 3);
+    }
+
+    /// T-365: a suspect active link is left only for one that answers steadily, keeps its
+    /// handle while suspect, and its later death does not count a second drop.
+    #[test]
+    fn a_suspect_link_is_left_only_for_a_steady_one() {
+        let mut t = all();
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        t.report(LinkKind::Usb4, Some((1, RTT)), ms(0), false);
+        // Alone: suspect, but still the active one, with its connection.
+        assert_eq!(t.suspect(LinkKind::Usb4, ms(400), false), None);
+        assert_eq!(t.active(), Some((LinkKind::Usb4, &1)));
+        assert!(t.statuses()[0].suspect);
+        assert_eq!(t.statuses()[0].rtt, Some(RTT));
+        // A healthy backup appears: input moves to it at once, even with a hold.
+        let e = t
+            .report(LinkKind::Wifi, Some((3, RTT)), ms(500), true)
+            .unwrap();
+        assert_eq!((e.from, e.to), (Some(LinkKind::Usb4), Some(LinkKind::Wifi)));
+        assert_eq!(e.took, Some(Duration::from_millis(500)));
+        assert_eq!(t.handles().len(), 2);
+        // The suspect link answers again: back after `settle`, same handle.
+        assert_eq!(
+            t.report(LinkKind::Usb4, Some((1, RTT)), ms(600), false),
+            None
+        );
+        assert!(!t.statuses()[0].suspect);
+        let e = t
+            .report(LinkKind::Usb4, Some((1, RTT)), ms(3600), false)
+            .unwrap();
+        assert_eq!(e.to, Some(LinkKind::Usb4));
+        // Suspect and then dead counts one drop, not two.
+        t.suspect(LinkKind::Usb4, ms(4000), false);
+        t.report(LinkKind::Usb4, None, ms(14_000), false);
+        assert_eq!(t.settle_for(LinkKind::Usb4, ms(14_000)), SETTLE * 2);
+    }
+
+    /// Without a healthy link, a suspect one is still better than none.
+    #[test]
+    fn when_the_active_dies_a_suspect_link_is_the_last_resort() {
+        let mut t = all();
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        t.report(LinkKind::Usb4, Some((1, RTT)), ms(0), false);
+        t.report(LinkKind::Wifi, Some((3, RTT)), ms(0), false);
+        t.suspect(LinkKind::Wifi, ms(100), false);
+        let e = t.report(LinkKind::Usb4, None, ms(200), false).unwrap();
+        assert_eq!(e.to, Some(LinkKind::Wifi));
+        // A healthy one answers: the suspect active one is left for it.
+        let e = t
+            .report(LinkKind::Ethernet, Some((2, RTT)), ms(300), false)
+            .unwrap();
+        assert_eq!(e.to, Some(LinkKind::Ethernet));
     }
 
     fn kind() -> impl Strategy<Value = LinkKind> {
