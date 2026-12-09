@@ -600,7 +600,9 @@ async fn the_session_survives_the_managers_dead_link_and_redial() {
     let accepted = Arc::new(AtomicUsize::new(0));
     let n = accepted.clone();
     let mac_task = tokio::spawn(async move {
-        while let Some(Ok(conn)) = mac_ep.accept().await {
+        // A dial that fails halfway (sent while the cable was out) does not stop the rest.
+        while let Some(conn) = mac_ep.accept().await {
+            let Ok(conn) = conn else { continue };
             let (tx, n) = (inbox_tx.clone(), n.clone());
             tokio::spawn(async move {
                 let hello = Hello::new(Peer::Agent(Machine::A));
@@ -673,6 +675,7 @@ async fn the_session_survives_the_managers_dead_link_and_redial() {
 
     // Silence: suspect first (same connection, same path), dead at `dead_after`.
     relay.set(false);
+    let unplugged = std::time::Instant::now();
     // Dead: the manager drops the link and has nothing to offer until it dials again.
     tokio::time::timeout(
         Duration::from_secs(15),
@@ -692,6 +695,7 @@ async fn the_session_survives_the_managers_dead_link_and_redial() {
     );
 
     // The cable comes back: the manager dials again and the session moves to it.
+    println!("dead after {:?}", unplugged.elapsed());
     relay.set(true);
     within(async {
         while d.accepted.load(Ordering::SeqCst) < 2 {
@@ -699,6 +703,7 @@ async fn the_session_survives_the_managers_dead_link_and_redial() {
         }
     })
     .await;
+    println!("new path {:?} after the cable was cut", unplugged.elapsed());
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(d.running(), "the session ended before the redialled path");
     assert_eq!(held(&d.injected.borrow()).len(), 2);
