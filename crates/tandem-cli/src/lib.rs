@@ -8,5 +8,6 @@
 pub mod api;
 pub mod cli;
 pub mod mcp;
+pub mod parent;
 pub mod render;
 pub mod spec;
