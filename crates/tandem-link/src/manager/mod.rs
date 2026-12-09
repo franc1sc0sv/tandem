@@ -3,15 +3,20 @@
 //! Each configured link (USB4, Ethernet, Wi-Fi) has its own connection
 //! to the other agent and a health ping: every second on the backups and every
 //! 200 ms on the active one, so a cut cable is noticed well inside DESIGN §6's
-//! 1 s budget (T-310). The active link is the healthy one of highest priority: if it
-//! drops, it moves to the next as soon as its ping goes unanswered for
-//! [`HealthConfig::misses_to_drop`] windows in a row, or fails outright (without
-//! waiting for QUIC's idle timeout). With no healthy backup to move to, the active
-//! link waits longer for its Pong ([`HealthConfig::ping_interval`]): dropping it
-//! early would gain nothing and cost a reconnect. A backup waits longer still
-//! ([`HealthConfig::backup_patience`]): it carries nothing, and Wi-Fi's round trip
+//! 1 s budget (T-310). The active link is the healthy one of highest priority.
+//!
+//! "Input should move" and "the link is dead" are two different things (T-365). A link
+//! whose ping goes unanswered for [`HealthConfig::misses_to_drop`] windows in a row is
+//! *suspect*: if another link answers steadily, input moves there at once, but the
+//! suspect link's connection stays open and keeps being pinged, and with nowhere to go it
+//! stays the active one. It is *dead* (its connection closed and dialled again) only when
+//! it fails outright (the connection closed, the interface went away) or has not answered
+//! for [`HealthConfig::dead_after`]. A latency spike or a stall of a few seconds (of the
+//! peer, of the network or of this agent) therefore never closes a connection. Windows in
+//! which this agent's own runtime was frozen do not count as misses. A backup is suspect
+//! after [`HealthConfig::backup_patience`]: it carries nothing, and Wi-Fi's round trip
 //! spikes now and then; a backup whose ping is late is not moved to, though. A new address
-//! for a healthy link does not touch its connection: it is dialled once the link drops,
+//! for a healthy link does not touch its connection: it is dialled once the link dies,
 //! so a discovery that flickers never cuts a link that works. To go back to a
 //! better link that already dropped, it has to have
 //! [`HealthConfig::settle`] answering without cuts (hysteresis: a cable that
@@ -72,11 +77,16 @@ pub struct HealthConfig {
     /// How long a link that already dropped before has to answer without cuts before
     /// going back to it. With 0 it goes back on the first good ping.
     pub settle: Duration,
-    /// How long a backup's ping waits for its Pong. Longer than the active link's wait: a
-    /// backup carries nothing, and Wi-Fi's round trip spikes to hundreds of milliseconds
-    /// every few minutes (the Mac's radio). Dropping it on each spike also closed its
-    /// connection, which the other side saw closed and dialled again.
+    /// How long a backup's ping waits for its Pong before the backup is suspect. Longer
+    /// than the active link's wait: a backup carries nothing, and Wi-Fi's round trip spikes
+    /// to hundreds of milliseconds every few minutes (the Mac's radio). A backup late past
+    /// [`HealthConfig::misses_to_drop`] windows is already not moved to.
     pub backup_patience: Duration,
+    /// How long a link goes without any answer before it is dead: only then is its
+    /// connection closed and dialled again (T-365). Like a heartbeat timeout, seconds and
+    /// not windows: a stall of the peer, of the network or of this agent shorter than this
+    /// keeps the same connections. Never less than the other waits.
+    pub dead_after: Duration,
 }
 
 impl Default for HealthConfig {
@@ -89,6 +99,7 @@ impl Default for HealthConfig {
             connect_timeout: Duration::from_secs(1),
             settle: Duration::from_secs(3),
             backup_patience: Duration::from_secs(2),
+            dead_after: Duration::from_secs(10),
         }
     }
 }
@@ -100,33 +111,37 @@ impl HealthConfig {
         self.active_ping_interval + self.drop_after()
     }
 
-    /// How long a ping waits for its Pong while there is a healthy link to move to.
+    /// How long a ping waits for its Pong before the link is suspect.
     fn drop_after(&self) -> Duration {
         self.ping_timeout * self.misses_to_drop
     }
 
-    /// How long the active link's ping waits when there is no healthy backup: a
-    /// drop would leave input with no path at all, so a stall is given as long
-    /// as a backup's ping interval (1 s), and never less than the normal wait.
-    fn lone_patience(&self) -> Duration {
-        self.ping_interval.max(self.drop_after())
+    /// How long a backup's ping waits before the backup is suspect.
+    fn backup_suspect_after(&self) -> Duration {
+        self.backup_patience.max(self.drop_after())
+    }
+
+    /// How long a link goes without an answer before its connection is closed.
+    fn dead_limit(&self) -> Duration {
+        self.dead_after.max(self.backup_suspect_after())
     }
 }
+
+/// A window that ends this much later than it should was not the network: this agent's
+/// runtime did not run (a blocking call, the machine under load or asleep). It is not
+/// counted as a miss (T-365).
+const LOCAL_STALL: Duration = Duration::from_secs(1);
 
 /// What each ping task needs to know about the others to pick its pace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Cadence {
     active: Option<LinkKind>,
-    /// Some link other than the active one is healthy and its ping is not stalled.
-    backup_ready: bool,
 }
 
 impl Cadence {
     fn of<H>(table: &LinkTable<H>) -> Self {
-        let active = table.active().map(|(kind, _)| kind);
         Self {
-            active,
-            backup_ready: table.steady_backup(active),
+            active: table.active().map(|(kind, _)| kind),
         }
     }
 }
@@ -156,8 +171,17 @@ pub struct Snapshot<H> {
     pub active: Option<ActiveLink<H>>,
     /// All the configured links, in priority order.
     pub links: Vec<LinkStatus>,
-    /// The connection of each healthy link (the active one included).
+    /// The connection of each live link (the active one and suspect ones included).
     pub handles: BTreeMap<LinkKind, H>,
+}
+
+impl<H> Snapshot<H> {
+    /// Some link answers its pings on time (healthy and not suspect). The active link can
+    /// still be `Some` without this: a suspect link keeps carrying input while it has
+    /// nowhere to go (T-365).
+    pub fn answering(&self) -> bool {
+        self.links.iter().any(|l| l.rtt.is_some() && !l.suspect)
+    }
 }
 
 /// Running manager. Dropping it stops the pings and closes the
@@ -227,11 +251,14 @@ impl Drop for LinkHold {
 
 /// What a ping task tells the manager.
 enum Probe<H> {
-    /// The result of a ping: `Some((handle, rtt))` if it answered.
+    /// The result of a ping: `Some((handle, rtt))` if it answered, `None` if the link is
+    /// dead (its connection failed or it did not answer for `dead_after`).
     Done(Option<(H, Duration)>),
     /// A backup's ping has gone past the active link's wait without its Pong: it stays
     /// healthy (a backup has more patience) but it is not steady enough to move to.
     Stalled,
+    /// The ping is late past its windows: the link is suspect, its connection still open.
+    Suspect,
 }
 
 type Report<H> = (LinkKind, Probe<H>);
@@ -251,6 +278,7 @@ impl<H: Clone + Send + Sync + 'static> LinkManager<H> {
             config.ping_timeout,
             config.connect_timeout,
             config.backup_patience,
+            config.dead_after,
         ]
         .contains(&Duration::ZERO)
             || config.misses_to_drop == 0
@@ -333,11 +361,12 @@ impl<H: Clone + Send + Sync + 'static> LinkManager<H> {
                         let event = match probe {
                             Probe::Done(up) => table.report(kind, up, Instant::now(), held),
                             Probe::Stalled => {
-                                table.stalled(kind);
+                                table.stalled(kind, Instant::now());
                                 None
                             }
+                            Probe::Suspect => table.suspect(kind, Instant::now(), held),
                         };
-                        // A link that dropped with a new address waiting: it is dialled there.
+                        // A link that died with a new address waiting: it is dialled there.
                         if let Some(c) = table.readdress(kind) {
                             tracing::info!(link = %c.kind, addr = %c.addr, "the link is dialled on its new address");
                             if let Some(old) = pingers.remove(&kind) {
@@ -452,7 +481,8 @@ enum Failure<E> {
     Connect(E),
     ConnectTimeout,
     Ping(E),
-    PingTimeout,
+    /// No answer for this long (`dead_after`).
+    PingTimeout(Duration),
 }
 
 impl<E: fmt::Display> fmt::Display for Failure<E> {
@@ -461,7 +491,9 @@ impl<E: fmt::Display> fmt::Display for Failure<E> {
             Failure::Connect(e) => write!(f, "cannot connect: {e}"),
             Failure::ConnectTimeout => f.write_str("the connection did not answer in time"),
             Failure::Ping(e) => write!(f, "ping failed: {e}"),
-            Failure::PingTimeout => f.write_str("the ping did not answer in time"),
+            Failure::PingTimeout(waited) => {
+                write!(f, "no answer for {} ms", waited.as_millis())
+            }
         }
     }
 }
@@ -501,21 +533,27 @@ async fn run_link<P: Prober>(
             }
         }
         last_start = Some(Instant::now());
-        let stalled = || {
-            let _ = reports.send((link.kind, Probe::Stalled));
+        let tell = |probe: Probe<P::Handle>| {
+            let _ = reports.send((link.kind, probe));
         };
-        let up = match probe_once(&*prober, link, &mut session, &config, &active, stalled).await {
-            Ok(up) => {
+        let up = match probe_once(&*prober, link, &mut session, &config, &active, tell).await {
+            Ok((up, late)) => {
                 if !was_up {
                     tracing::info!(link = %link.kind, addr = %link.addr, "healthy link");
+                } else if late {
+                    tracing::info!(
+                        link = %link.kind,
+                        rtt_ms = up.1.as_millis(),
+                        "the suspect link answers again on the same connection"
+                    );
                 }
                 Some(up)
             }
             Err(failure) => {
                 if was_up {
-                    tracing::warn!(link = %link.kind, addr = %link.addr, "link down: {failure}");
+                    tracing::warn!(link = %link.kind, addr = %link.addr, "link dead: {failure}");
                 } else {
-                    tracing::debug!(link = %link.kind, addr = %link.addr, "link down: {failure}");
+                    tracing::debug!(link = %link.kind, addr = %link.addr, "link dead: {failure}");
                 }
                 None
             }
@@ -527,14 +565,16 @@ async fn run_link<P: Prober>(
     }
 }
 
+/// One ping. `Ok((handle and rtt, late))`, where `late` says it was suspect before its
+/// Pong came. The session is only discarded when the link is dead.
 async fn probe_once<P: Prober>(
     prober: &P,
     link: LinkCandidate,
     session: &mut Option<P::Session>,
     config: &HealthConfig,
     cadence: &watch::Receiver<Cadence>,
-    stalled: impl Fn(),
-) -> Result<(P::Handle, Duration), Failure<P::Error>> {
+    tell: impl Fn(Probe<P::Handle>),
+) -> Result<((P::Handle, Duration), bool), Failure<P::Error>> {
     let addr = link.addr;
     let s = match session {
         Some(s) => s,
@@ -545,33 +585,59 @@ async fn probe_once<P: Prober>(
         },
     };
     let start = Instant::now();
+    let mut suspect_told = false;
     let result = {
         let ping = prober.ping(s);
         tokio::pin!(ping);
-        let mut misses = 0;
+        // Time spent waiting in windows that count: those in which this agent ran.
+        let mut waited = Duration::ZERO;
+        let mut misses = 0u32;
         let mut stall_told = false;
         loop {
+            let window = Instant::now();
             match time::timeout(config.ping_timeout, &mut ping).await {
                 Ok(Ok(())) => break Ok(()),
-                // An error (the connection closed, for example) is a drop right away.
+                // An error (the connection closed, for example) is a death right away.
                 Ok(Err(e)) => break Err(Failure::Ping(e)),
                 Err(_) => {
-                    misses += 1;
-                    // Looked at on every window: a backup that turns healthy while
-                    // the active one stalls ends the extra patience.
-                    let c = *cadence.borrow();
-                    let active = c.active == Some(link.kind);
-                    let limit = match (active, c.backup_ready) {
-                        (true, false) => config.lone_patience(),
-                        (true, true) => config.drop_after(),
-                        (false, _) => config.backup_patience.max(config.drop_after()),
-                    };
-                    if start.elapsed() >= limit {
-                        break Err(Failure::PingTimeout);
+                    let took = window.elapsed();
+                    if took > config.ping_timeout + LOCAL_STALL {
+                        // The timer fired late: this agent was frozen, not the link. The
+                        // Pong may be waiting to be read; the window is not a miss.
+                        tracing::warn!(
+                            link = %link.kind,
+                            stalled_ms = took.saturating_sub(config.ping_timeout).as_millis(),
+                            "this agent did not run for a while: the ping window does not count"
+                        );
+                        continue;
                     }
-                    if !active && !stall_told && start.elapsed() >= config.drop_after() {
+                    waited += took;
+                    misses += 1;
+                    if waited >= config.dead_limit() {
+                        break Err(Failure::PingTimeout(waited));
+                    }
+                    // Looked at on every window: the link may become the active one.
+                    let active = cadence.borrow().active == Some(link.kind);
+                    if !stall_told && waited >= config.drop_after() {
                         stall_told = true;
-                        stalled();
+                        if !active {
+                            tell(Probe::Stalled);
+                        }
+                    }
+                    let suspect_after = if active {
+                        config.drop_after()
+                    } else {
+                        config.backup_suspect_after()
+                    };
+                    if !suspect_told && waited >= suspect_after {
+                        suspect_told = true;
+                        tracing::info!(
+                            link = %link.kind,
+                            waited_ms = waited.as_millis(),
+                            active,
+                            "suspect link: its Pong is late, the connection is kept"
+                        );
+                        tell(Probe::Suspect);
                     }
                     tracing::debug!(%addr, misses, "missed probe, still waiting for the Pong");
                 }
@@ -579,10 +645,9 @@ async fn probe_once<P: Prober>(
         }
     };
     match result {
-        Ok(()) => Ok((P::handle(s), start.elapsed())),
+        Ok(()) => Ok(((P::handle(s), start.elapsed()), suspect_told)),
         Err(failure) => {
-            // A ping cut off halfway may leave the stream misaligned: the
-            // session is discarded and the next ping connects again.
+            // Dead: the connection is closed and the next ping dials again.
             *session = None;
             Err(failure)
         }

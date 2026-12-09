@@ -535,10 +535,16 @@ async fn killing_the_pc_mid_shutdown_leaves_the_mac_coherent() {
         "{events:?}"
     );
     let s = state_until(&mut ui_mac, "the PC considered off", |s| !s.on.b).await;
-    assert!(matches!(
-        ui_mac.request(UiCommand::GetPeer).await.unwrap(),
-        Reply::Peer(PeerStatus::Paired { link: None, .. })
-    ));
+    // A killed process closes nothing: its link is dead only after `dead_after` (T-365).
+    within("the PC's link drops", async {
+        while !matches!(
+            ui_mac.request(UiCommand::GetPeer).await.unwrap(),
+            Reply::Peer(PeerStatus::Paired { link: None, .. })
+        ) {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await;
     // It keeps serving: the orchestrator was not left taken.
     assert_eq!(
         rejected(

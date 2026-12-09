@@ -238,8 +238,13 @@ impl DeskBuilder {
                 tokio::spawn(async move {
                     let mut was = false;
                     loop {
-                        let active = snapshots.borrow_and_update().active.is_some();
-                        up.send_replace(active);
+                        let (active, answering) = {
+                            let s = snapshots.borrow_and_update();
+                            (s.active.is_some(), s.answering())
+                        };
+                        // As `tandemd::network`: a suspect link keeps the peer (T-365), but
+                        // only one that answers on time says the other is on.
+                        up.send_replace(answering);
                         if active && !was {
                             near.set_peer(announce.clone());
                         } else if !active && was {

@@ -10,7 +10,8 @@ use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wire {
     Up,
-    /// Cable disconnected: nothing answers or fails, just silence.
+    /// Cable disconnected: nothing answers or fails, just silence. A ping already sent
+    /// gets its Pong once the wire is back (the transport retransmits it).
     Cut,
     /// The peer rejects the connection instantly.
     Refused,
@@ -29,11 +30,24 @@ struct FakeNet {
     /// Pongs answered per address.
     answered: Mutex<HashMap<SocketAddr, u32>>,
     connects: Mutex<u32>,
+    /// Sessions the manager discarded (connections closed).
+    closes: Mutex<u32>,
+    /// Woken on every change of a wire.
+    changed: tokio::sync::Notify,
 }
 
 impl FakeNet {
     fn set(&self, addr: SocketAddr, wire: Wire) {
         self.wires.lock().unwrap().insert(addr, wire);
+        self.changed.notify_waiters();
+    }
+
+    fn connects(&self) -> u32 {
+        *self.connects.lock().unwrap()
+    }
+
+    fn closes(&self) -> u32 {
+        *self.closes.lock().unwrap()
     }
 
     fn slow_next_ping(&self, addr: SocketAddr, by: Duration) {
@@ -54,38 +68,58 @@ struct FakeProber(Arc<FakeNet>);
 /// Handle = (address, connection number), to see reconnections.
 type Handle = (SocketAddr, u32);
 
+/// A connection: dropping it counts as closing it.
+struct FakeSession {
+    handle: Handle,
+    net: Arc<FakeNet>,
+}
+
+impl Drop for FakeSession {
+    fn drop(&mut self) {
+        *self.net.closes.lock().unwrap() += 1;
+    }
+}
+
 impl Prober for FakeProber {
-    type Session = Handle;
+    type Session = FakeSession;
     type Handle = Handle;
     type Error = Refused;
 
-    async fn connect(&self, addr: SocketAddr) -> Result<Handle, Refused> {
+    async fn connect(&self, addr: SocketAddr) -> Result<FakeSession, Refused> {
         match self.0.get(addr) {
             Wire::Up => {
                 let mut n = self.0.connects.lock().unwrap();
                 *n += 1;
-                Ok((addr, *n))
+                Ok(FakeSession {
+                    handle: (addr, *n),
+                    net: self.0.clone(),
+                })
             }
             Wire::Refused => Err(Refused),
             Wire::Cut => std::future::pending().await,
         }
     }
 
-    async fn ping(&self, s: &mut Handle) -> Result<(), Refused> {
-        match self.0.get(s.0) {
-            Wire::Up => {
-                let slow = self.0.slow_once.lock().unwrap().remove(&s.0);
-                time::sleep(slow.unwrap_or(Duration::from_millis(2))).await;
-                *self.0.answered.lock().unwrap().entry(s.0).or_default() += 1;
-                Ok(())
+    async fn ping(&self, s: &mut FakeSession) -> Result<(), Refused> {
+        let addr = s.handle.0;
+        loop {
+            let changed = self.0.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            match self.0.get(addr) {
+                Wire::Up => break,
+                Wire::Refused => return Err(Refused),
+                Wire::Cut => changed.await,
             }
-            Wire::Refused => Err(Refused),
-            Wire::Cut => std::future::pending().await,
         }
+        let slow = self.0.slow_once.lock().unwrap().remove(&addr);
+        time::sleep(slow.unwrap_or(Duration::from_millis(2))).await;
+        *self.0.answered.lock().unwrap().entry(addr).or_default() += 1;
+        Ok(())
     }
 
-    fn handle(s: &Handle) -> Handle {
-        *s
+    fn handle(s: &FakeSession) -> Handle {
+        s.handle
     }
 }
 
@@ -178,19 +212,20 @@ async fn preferred_dropping_switches_in_under_1_s_and_comes_back() {
         took >= settle && took <= settle + Duration::from_millis(1100),
         "came back in {took:?}"
     );
-    // It is a new connection, not the one that was cut.
-    assert_ne!(rig.manager.active().unwrap().handle, first_usb4);
+    // T-365: the cut was shorter than `dead_after`, so it is the same connection.
+    assert_eq!(rig.manager.active().unwrap().handle, first_usb4);
+    assert_eq!(rig.net.closes(), 0);
 }
 
 const ALL_KINDS: [LinkKind; 3] = LinkKind::ALL;
 
-/// Cuts and restores USB4 every 350 ms (a 700 ms cycle) for `cycles` cycles.
-async fn flap(net: &FakeNet, cycles: u32) {
+/// Cuts USB4 for `cut` and restores it for `up`, `cycles` times.
+async fn flap(net: &FakeNet, cycles: u32, cut: Duration, up: Duration) {
     for _ in 0..cycles {
         net.set(addr(LinkKind::Usb4), Wire::Cut);
-        time::sleep(Duration::from_millis(350)).await;
+        time::sleep(cut).await;
         net.set(addr(LinkKind::Usb4), Wire::Up);
-        time::sleep(Duration::from_millis(350)).await;
+        time::sleep(up).await;
     }
 }
 
@@ -213,15 +248,18 @@ async fn a_flickering_usb4_does_not_move_the_link_and_returns_after_settling() {
         rig.until_active(Some(Usb4)).await;
         time::sleep(Duration::from_millis(offset_ms)).await;
 
-        // The first ping that falls in a cut moves to Ethernet; after that, 30 s of
-        // flickering without any change.
+        // Cuts of 1.5 s, 0.5 s apart (the suspect threshold is 2 × 200 ms). The first ping that falls
+        // in a cut moves to Ethernet; after that, 30 s of flickering without any change,
+        // and the USB4 connection is never closed (T-365).
         let net = rig.net.clone();
-        let flapping = tokio::spawn(async move { flap(&net, 43).await });
+        let ms = Duration::from_millis;
+        let flapping = tokio::spawn(async move { flap(&net, 15, ms(1500), ms(500)).await });
         rig.until_active(Some(Ethernet)).await;
         flapping.await.unwrap();
         let during = drain(&mut rig);
         assert!(during.is_empty(), "offset {offset_ms} ms: {during:?}");
         assert_eq!(rig.manager.active().unwrap().kind, Ethernet);
+        assert_eq!(rig.net.closes(), 0, "offset {offset_ms} ms");
 
         // Still: it returns to USB4 once it has been steady for the longer wait its drops
         // earned (T-364), at most MAX_SETTLE, plus a backup's patience and the next ping.
@@ -238,6 +276,22 @@ async fn a_flickering_usb4_does_not_move_the_link_and_returns_after_settling() {
             "offset {offset_ms} ms: came back in {took:?}"
         );
     }
+}
+
+/// T-365: silences shorter than the suspect threshold (a cable that flickers for 350 ms, or
+/// Wi-Fi's spikes) do not even move input: the late Pong arrives on the same connection.
+#[tokio::test(start_paused = true)]
+async fn short_silences_do_not_move_the_link_at_all() {
+    use LinkKind::*;
+    let mut rig = Rig::new(&ALL_KINDS, &ALL_KINDS);
+    rig.until_active(Some(Usb4)).await;
+    let usb4 = rig.manager.active().unwrap().handle;
+    let ms = Duration::from_millis;
+    flap(&rig.net, 43, ms(350), ms(350)).await;
+    time::sleep(Duration::from_secs(1)).await;
+    assert!(drain(&mut rig).is_empty(), "{:?}", rig.seen);
+    assert_eq!(rig.manager.active().unwrap().handle, usb4);
+    assert_eq!(rig.net.closes(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -376,48 +430,165 @@ async fn the_fast_pace_follows_the_active_link_after_a_failover() {
     );
 }
 
+/// Checks every 50 ms over `span` that `kind` stays the active link.
+async fn stays_active(rig: &Rig, kind: LinkKind, span: Duration) {
+    let end = Instant::now() + span;
+    while Instant::now() < end {
+        let active = rig.manager.active().map(|a| a.kind);
+        assert_eq!(active, Some(kind), "at {:?}", end - Instant::now());
+        time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// T-365, criterion 1: stalls of 1, 3 and 8 s of the only link. Input has nowhere else to go,
+/// so the link stays the active one, suspect, and its connection is never closed.
 #[tokio::test(start_paused = true)]
-async fn without_a_healthy_backup_a_stall_is_tolerated_longer() {
+async fn without_a_backup_a_stall_never_leaves_the_link_nor_closes_it() {
     use LinkKind::*;
-    let config = HealthConfig::default();
     let mut rig = Rig::new(&ALL_KINDS, &[Wifi]);
     rig.until_active(Some(Wifi)).await;
-    time::sleep(Duration::from_secs(2)).await;
-
-    // Pongs 700 ms late (more than the 400 ms that drops a link with a backup, less
-    // than the 1 s of patience): Wi-Fi is the only path, so it is kept.
-    let stall = Duration::from_millis(700);
-    assert!(stall > config.ping_timeout * config.misses_to_drop);
-    for _ in 0..10 {
-        rig.net.slow_next_ping(addr(Wifi), stall);
-        time::sleep(Duration::from_secs(2)).await;
+    let wifi = rig.manager.active().unwrap().handle;
+    for secs in [1, 3, 8] {
+        right_after_a_good_ping(&rig, Wifi).await;
+        rig.net.set(addr(Wifi), Wire::Cut);
+        let mut watch = rig.manager.watch();
+        let check = stays_active(&rig, Wifi, Duration::from_secs(secs));
+        let (_, seen) = tokio::join!(check, async {
+            time::timeout(
+                Duration::from_secs(secs),
+                watch.wait_for(|s| s.links.iter().any(|l| l.kind == Wifi && l.suspect)),
+            )
+            .await
+            .is_ok()
+        });
+        assert!(seen, "{secs} s: the stalled link is not shown suspect");
+        rig.net.set(addr(Wifi), Wire::Up);
+        stays_active(&rig, Wifi, Duration::from_secs(2)).await;
+        let links = rig.manager.links();
+        assert!(links.iter().all(|l| !l.suspect), "{secs} s: {links:?}");
     }
     assert!(drain(&mut rig).is_empty(), "{:?}", rig.seen);
-    assert_eq!(rig.manager.active().unwrap().kind, Wifi);
+    assert_eq!(rig.manager.active().unwrap().handle, wifi);
+    assert_eq!(rig.net.closes(), 0);
+    assert_eq!(rig.net.connects(), 1);
+}
 
-    // A real cut is still noticed: within one fast interval plus the patience.
-    right_after_a_good_ping(&rig, Wifi).await;
-    rig.net.set(addr(Wifi), Wire::Cut);
+/// T-365, criterion 2: the same stalls with a healthy backup move input to it in under 1 s,
+/// and back after the link's settle (longer each time, T-364), over the same connection.
+#[tokio::test(start_paused = true)]
+async fn with_a_backup_a_stall_moves_input_and_keeps_the_connection() {
+    use LinkKind::*;
+    let config = HealthConfig::default();
+    let mut rig = Rig::new(&[Usb4, Ethernet], &[Usb4, Ethernet]);
+    rig.until_active(Some(Usb4)).await;
+    let usb4 = rig.manager.active().unwrap().handle;
+    time::sleep(Duration::from_secs(2)).await;
+    let eth = rig.manager.snapshot().handles[&Ethernet];
+    for (i, secs) in [1u64, 3, 8].into_iter().enumerate() {
+        time::sleep(Duration::from_secs(2)).await;
+        let cut = Instant::now();
+        rig.net.set(addr(Usb4), Wire::Cut);
+        let took = rig.until_active(Some(Ethernet)).await;
+        assert!(took < MAX_SWITCH, "{secs} s: switched in {took:?}");
+        assert_eq!(rig.manager.active().unwrap().handle, eth);
+        time::sleep_until(cut + Duration::from_secs(secs)).await;
+        rig.net.set(addr(Usb4), Wire::Up);
+        let took = rig.until_active(Some(Usb4)).await;
+        let settle = config.settle * (1 << i);
+        assert!(
+            took >= settle && took <= settle + config.ping_interval + Duration::from_millis(100),
+            "{secs} s: came back in {took:?}"
+        );
+        assert_eq!(rig.manager.active().unwrap().handle, usb4, "{secs} s");
+    }
+    assert_eq!(rig.net.closes(), 0);
+    assert_eq!(rig.net.connects(), 2);
+}
+
+/// T-365, criterion 3: both links stall at once (the peer froze). Nothing is torn down
+/// while under `dead_after`; past it, the links are dead and dialled again.
+#[tokio::test(start_paused = true)]
+async fn when_every_link_stalls_nothing_is_torn_down_until_dead_after() {
+    use LinkKind::*;
+    let config = HealthConfig::default();
+    let mut rig = Rig::new(&[Usb4, Wifi], &[Usb4, Wifi]);
+    rig.until_active(Some(Usb4)).await;
+    time::sleep(Duration::from_secs(2)).await;
+    let mut watch = rig.manager.watch();
+    let both = |net: &FakeNet, wire| {
+        net.set(addr(Usb4), wire);
+        net.set(addr(Wifi), wire);
+    };
+    both(&rig.net, Wire::Cut);
+    // The active link is never `None` in any snapshot.
+    let none = tokio::spawn(async move { watch.wait_for(|s| s.active.is_none()).await.is_ok() });
+    time::sleep(Duration::from_secs(8)).await;
+    both(&rig.net, Wire::Up);
+    time::sleep(Duration::from_secs(1)).await;
+    assert!(!none.is_finished(), "the active link went to None");
+    none.abort();
+    assert!(rig.manager.active().is_some());
+    assert!(
+        drain(&mut rig).iter().all(|e| e.to.is_some()),
+        "{:?}",
+        rig.seen
+    );
+    assert_eq!(rig.net.closes(), 0);
+    assert_eq!(rig.net.connects(), 2);
+
+    // Past `dead_after` without any answer: dead, the connections closed and dialled again.
+    time::sleep(Duration::from_secs(2)).await;
+    both(&rig.net, Wire::Cut);
     let took = rig.until_active(None).await;
     assert!(
-        took <= config.active_ping_interval + config.ping_interval + Duration::from_millis(10),
+        took >= config.dead_after && took <= config.dead_after + config.ping_interval * 2,
         "{took:?}"
     );
+    assert_eq!(rig.net.closes(), 2);
+    both(&rig.net, Wire::Up);
+    while rig.manager.active().is_none() {
+        rig.next().await;
+    }
+    assert_eq!(rig.net.connects(), 4);
+}
 
-    // With a healthy backup the same stall is a drop.
-    rig.net.set(addr(Wifi), Wire::Up);
-    rig.net.set(addr(Ethernet), Wire::Up);
-    rig.until_active(Some(Ethernet)).await;
-    time::sleep(Duration::from_secs(5)).await;
-    assert!(
-        rig.manager
-            .links()
-            .iter()
-            .all(|l| l.kind == Usb4 || l.rtt.is_some())
-    );
-    rig.net.slow_next_ping(addr(Ethernet), stall);
-    let took = rig.until_active(Some(Wifi)).await;
-    assert!(took < MAX_SWITCH, "{took:?}");
+/// T-365, criterion 4: this agent's runtime froze for 5 s while a ping waited for its Pong
+/// (the PC on 2026-12-09). The late timer is not counted as misses: nothing switches.
+#[tokio::test(start_paused = true)]
+async fn a_frozen_local_runtime_counts_no_misses() {
+    use LinkKind::*;
+    let mut rig = Rig::new(&[Usb4, Ethernet], &[Usb4, Ethernet]);
+    rig.until_active(Some(Usb4)).await;
+    time::sleep(Duration::from_secs(3)).await;
+    right_after_a_good_ping(&rig, Usb4).await;
+    rig.net.set(addr(Usb4), Wire::Cut);
+    // The next ping goes out at 200 ms and waits for its Pong.
+    time::sleep(Duration::from_millis(250)).await;
+    // Frozen: the clock jumps 5 s at once, so the ping's timer fires 5 s late.
+    time::advance(Duration::from_secs(5)).await;
+    rig.net.set(addr(Usb4), Wire::Up);
+    time::sleep(Duration::from_secs(2)).await;
+    assert!(drain(&mut rig).is_empty(), "{:?}", rig.seen);
+    assert_eq!(rig.manager.active().unwrap().kind, Usb4);
+    assert!(rig.manager.links().iter().all(|l| !l.suspect));
+    assert_eq!(rig.net.closes(), 0);
+}
+
+/// The same 5 s of silence coming from the network is a switch: a guard that the test above
+/// really exercises the detection.
+#[tokio::test(start_paused = true)]
+async fn a_real_silence_of_the_same_length_does_switch() {
+    use LinkKind::*;
+    let mut rig = Rig::new(&[Usb4, Ethernet], &[Usb4, Ethernet]);
+    rig.until_active(Some(Usb4)).await;
+    time::sleep(Duration::from_secs(3)).await;
+    right_after_a_good_ping(&rig, Usb4).await;
+    rig.net.set(addr(Usb4), Wire::Cut);
+    time::sleep(Duration::from_millis(5250)).await;
+    rig.net.set(addr(Usb4), Wire::Up);
+    let e = rig.next().await;
+    assert_eq!((e.from, e.to), (Some(Usb4), Some(Ethernet)));
+    assert_eq!(rig.net.closes(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -522,8 +693,19 @@ async fn the_snapshot_shows_each_links_health() {
 
     let mut watch = rig.manager.watch();
     rig.net.set(addr(LinkKind::Ethernet), Wire::Cut);
+    // Suspect first, with its connection and last round trip; dead after `dead_after`.
     let snap = time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(1),
+        watch.wait_for(|s| s.links[0].suspect),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .clone();
+    assert_eq!(snap.active.map(|a| a.kind), Some(LinkKind::Ethernet));
+    assert_eq!(snap.links[0].rtt, Some(Duration::from_millis(2)));
+    let snap = time::timeout(
+        HealthConfig::default().dead_after + Duration::from_secs(1),
         watch.wait_for(|s| s.active.is_none()),
     )
     .await
@@ -759,12 +941,13 @@ async fn a_backup_rides_out_latency_spikes_and_keeps_its_connection() {
     assert_eq!(*rig.net.connects.lock().unwrap(), connects);
     assert!(drain(&mut rig).is_empty(), "{:?}", rig.seen);
 
-    // A backup that is really cut is still seen down, within its patience.
+    // A backup that is really cut is seen suspect within its patience, and dead (its
+    // connection closed) only after `dead_after`.
     rig.net.set(addr(Wifi), Wire::Cut);
     let start = Instant::now();
     let mut watch = rig.manager.watch();
     watch
-        .wait_for(|s| s.links.iter().any(|l| l.kind == Wifi && l.rtt.is_none()))
+        .wait_for(|s| s.links.iter().any(|l| l.kind == Wifi && l.suspect))
         .await
         .unwrap();
     let took = start.elapsed();
@@ -772,4 +955,92 @@ async fn a_backup_rides_out_latency_spikes_and_keeps_its_connection() {
         took <= config.ping_interval + config.backup_patience + Duration::from_millis(10),
         "{took:?}"
     );
+    assert_eq!(rig.net.closes(), 0);
+    watch
+        .wait_for(|s| s.links.iter().any(|l| l.kind == Wifi && l.rtt.is_none()))
+        .await
+        .unwrap();
+    let took = start.elapsed();
+    assert!(
+        took >= config.dead_after && took <= config.ping_interval + config.dead_after,
+        "{took:?}"
+    );
+    assert_eq!(rig.net.closes(), 1);
+}
+
+mod stalls {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// One silence: which links go quiet, for how long, and how long until the next.
+    #[derive(Debug, Clone, Copy)]
+    struct Silence {
+        usb4: bool,
+        wifi: bool,
+        for_ms: u64,
+        then_ms: u64,
+    }
+
+    fn silence() -> impl Strategy<Value = Silence> {
+        // Strictly shorter than `dead_after` (10 s), with margin for the ping in flight.
+        (any::<bool>(), any::<bool>(), 0u64..9_500, 0u64..4_000).prop_map(
+            |(usb4, wifi, for_ms, then_ms)| Silence {
+                usb4,
+                wifi: wifi || !usb4,
+                for_ms,
+                then_ms,
+            },
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        /// T-365, criterion 5: whatever the late Pongs (shorter than `dead_after`), no
+        /// connection is closed and the active link is never `None`.
+        #[test]
+        fn late_pongs_never_close_a_connection_nor_leave_input_without_a_link(
+            silences in prop::collection::vec(silence(), 1..8),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            let (went_none, closes, connects, tos) = rt.block_on(async {
+                use LinkKind::*;
+                let mut rig = Rig::new(&[Usb4, Wifi], &[Usb4, Wifi]);
+                rig.until_active(Some(Usb4)).await;
+                time::sleep(Duration::from_secs(2)).await;
+                let mut watch = rig.manager.watch();
+                let none = tokio::spawn(async move {
+                    watch.wait_for(|s| s.active.is_none()).await.is_ok()
+                });
+                for s in silences {
+                    let quiet: Vec<_> = [(Usb4, s.usb4), (Wifi, s.wifi)]
+                        .into_iter()
+                        .filter_map(|(k, q)| q.then_some(k))
+                        .collect();
+                    for k in &quiet {
+                        rig.net.set(addr(*k), Wire::Cut);
+                    }
+                    time::sleep(Duration::from_millis(s.for_ms)).await;
+                    for k in &quiet {
+                        rig.net.set(addr(*k), Wire::Up);
+                    }
+                    // The Pongs that were waiting arrive before the next silence.
+                    time::sleep(Duration::from_millis(s.then_ms + 50)).await;
+                }
+                let went_none = none.is_finished();
+                none.abort();
+                let tos: Vec<_> = drain(&mut rig).iter().map(|e| e.to).collect();
+                (went_none, rig.net.closes(), rig.net.connects(), tos)
+            });
+            prop_assert!(!went_none, "the active link went to None: {:?}", tos);
+            prop_assert_eq!(closes, 0);
+            prop_assert_eq!(connects, 2);
+            prop_assert!(tos.iter().all(Option::is_some), "{:?}", tos);
+        }
+    }
 }

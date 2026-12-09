@@ -78,7 +78,14 @@ impl NetMetrics {
     /// `links` (not configured) counts as not answering.
     pub fn observe(&mut self, links: &[LinkStatus], active: Option<LinkKind>) {
         for (kind, p) in &mut self.paths {
-            p.rtt = links.iter().find(|l| l.kind == *kind).and_then(|l| l.rtt);
+            // A suspect link that is not carrying input is not ready to take it (T-365): it
+            // shows down, although its connection is still open. The active one, even
+            // suspect, still carries the input.
+            p.rtt = links
+                .iter()
+                .find(|l| l.kind == *kind)
+                .filter(|l| !l.suspect || active == Some(*kind))
+                .and_then(|l| l.rtt);
             p.ever_up |= p.rtt.is_some();
         }
         self.active = active;
