@@ -669,6 +669,20 @@ describe("real source", () => {
       expect(store.desk).toMatchObject({ trouble: "none", connection: { kind: "connected" } });
     });
 
+    it("becoming visible again asks the session to really refresh", async () => {
+      const refresh = vi.fn(async () => {});
+      const bridge = {
+        snapshot: async () => usb4(),
+        onSnapshot: async () => {},
+        refresh,
+      } as unknown as Bridge;
+      const store = new Store(new LiveSource(bridge));
+      await store.start();
+      expect(refresh).not.toHaveBeenCalled();
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(refresh).toHaveBeenCalledTimes(1);
+    });
+
     it("an agent that was never there is not held", async () => {
       let push: ((s: Snapshot) => void) | undefined;
       const bridge = {

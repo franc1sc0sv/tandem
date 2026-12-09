@@ -412,14 +412,20 @@ export class LiveSource implements Source {
       }),
     ).catch(() => {});
     this.bindNotices().catch(() => {});
-    // Back from sleep or from the background the window asks again instead of trusting what it drew.
+    // Back from sleep or from the background the session reconnects and asks for everything
+    // again (the fresh scene arrives as a snapshot); the cached one is shown meanwhile.
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", () => {
         if (document.visibilityState !== "visible") return;
-        Promise.resolve(this.bridge.snapshot()).then(push, () => {});
+        this.refresh();
       });
     }
     push(await this.bridge.snapshot());
+  }
+
+  /** Asks the session to reconnect and send everything again (T-371); the new scene arrives as a snapshot. */
+  refresh(): void {
+    if (typeof this.bridge.refresh === "function") Promise.resolve(this.bridge.refresh()).catch(() => {});
   }
 
   /** Resources and the network are requested only while a visible screen shows them. */

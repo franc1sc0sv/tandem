@@ -1146,16 +1146,21 @@ impl Agent {
     /// The paired peer seen over `link` (the link manager's active one, `None` if none sees
     /// it): the UI receives it smoothed by [`crate::connection`].
     pub fn set_peer_link(&self, name: String, link: Option<tandem_proto::Link>) {
-        let peer_on = self.state().is_on(self.machine().other());
-        self.set_peer_status(self.connection.status(name, link, peer_on));
+        self.connection.set(
+            name,
+            link,
+            || self.state().is_on(self.machine().other()),
+            |s| self.publish_peer(s),
+        );
     }
 
     /// Works out the connection again with the last link (a deadline passed, or the power
     /// state changed).
     pub fn refresh_connection(&self) {
-        if let PeerStatus::Paired { name, link, .. } = self.peer_status() {
-            self.set_peer_link(name, link);
-        }
+        self.connection.refresh(
+            || self.state().is_on(self.machine().other()),
+            |s| self.publish_peer(s),
+        );
     }
 
     pub fn connection_feed(&self) -> &crate::connection::Feed {
@@ -1163,6 +1168,13 @@ impl Agent {
     }
 
     pub fn set_peer_status(&self, status: PeerStatus) {
+        if status == PeerStatus::Unpaired {
+            self.connection.forget();
+        }
+        self.publish_peer(status);
+    }
+
+    fn publish_peer(&self, status: PeerStatus) {
         self.peer_status.send_if_modified(|s| {
             let changed = *s != status;
             *s = status;

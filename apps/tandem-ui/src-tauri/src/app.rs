@@ -205,6 +205,13 @@ fn agent_retry(session: tauri::State<'_, Handle>) {
     session.retry_now();
 }
 
+/// The window became visible again (T-371): the session reconnects and asks for everything,
+/// keeping the scene meanwhile.
+#[tauri::command]
+fn agent_refresh(session: tauri::State<'_, Handle>) {
+    session.refresh();
+}
+
 #[tauri::command]
 fn shortcuts_get(ui: tauri::State<'_, Ui>) -> ShortcutsView {
     lock(&ui.keys).view()
@@ -825,6 +832,7 @@ pub fn run() -> Result<(), tauri::Error> {
             agent_snapshot,
             agent_act,
             agent_retry,
+            agent_refresh,
             shortcuts_get,
             shortcuts_set,
             setup_get,

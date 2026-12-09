@@ -67,6 +67,8 @@ pub struct Tracker {
     held: Option<Link>,
     /// Since when there is no path.
     down_since: Option<Instant>,
+    /// The other machine was on at the previous observation.
+    peer_was_on: bool,
 }
 
 impl Tracker {
@@ -75,11 +77,19 @@ impl Tracker {
             policy,
             held: None,
             down_since: None,
+            peer_was_on: true,
         }
     }
 
     /// The connection at `now`, and when it may change on its own (without anything new seen).
     pub fn observe(&mut self, seen: &Seen, now: Instant) -> (Connection, Option<Instant>) {
+        // Turned on again (Wake-on-LAN, by hand): the time it spent off is not a drop, and the
+        // path it had an hour ago is not the one to hold.
+        if seen.peer_on && !self.peer_was_on {
+            self.down_since = None;
+            self.held = None;
+        }
+        self.peer_was_on = seen.peer_on;
         if let Some(link) = seen.link {
             self.held = Some(link);
             self.down_since = None;
@@ -129,6 +139,9 @@ impl Tracker {
 
 /// The tracker shared by the agent and [`run`]: the network writes the link and `run` wakes
 /// it up at its deadlines.
+///
+/// The current peer and link live here, and each status is worked out and published under the
+/// same lock: a refresh can never publish a link older than the one the network just set.
 #[derive(Debug)]
 pub struct Feed {
     inner: Mutex<FeedState>,
@@ -137,7 +150,10 @@ pub struct Feed {
 
 #[derive(Debug)]
 struct FeedState {
+    policy: Policy,
     tracker: Tracker,
+    /// The paired peer's name and its active link, as the network last set them.
+    current: Option<(String, Option<Link>)>,
     suspect: bool,
     off_reason: Option<String>,
     next: Option<Instant>,
@@ -153,7 +169,9 @@ impl Feed {
     pub fn new(policy: Policy) -> Self {
         Feed {
             inner: Mutex::new(FeedState {
+                policy,
                 tracker: Tracker::new(policy),
+                current: None,
                 suspect: false,
                 off_reason: None,
                 next: None,
@@ -166,9 +184,54 @@ impl Feed {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The paired peer's status with `link` as the active one, as of now.
-    pub fn status(&self, name: String, link: Option<Link>, peer_on: bool) -> PeerStatus {
+    /// The network sets the paired peer `name` and its active `link`; the resulting status is
+    /// handed to `publish` while the lock is held. A new peer starts with no history.
+    pub fn set(
+        &self,
+        name: String,
+        link: Option<Link>,
+        peer_on: impl FnOnce() -> bool,
+        publish: impl FnOnce(PeerStatus),
+    ) {
         let mut s = self.lock();
+        if s.current.as_ref().is_none_or(|(n, _)| *n != name) {
+            s.tracker = Tracker::new(s.policy);
+            s.off_reason = None;
+            s.suspect = false;
+        }
+        s.current = Some((name, link));
+        self.publish(s, peer_on, publish);
+    }
+
+    /// Works the status out again with the current link (a deadline passed, the power state
+    /// changed). Nothing without a paired peer.
+    pub fn refresh(&self, peer_on: impl FnOnce() -> bool, publish: impl FnOnce(PeerStatus)) {
+        let s = self.lock();
+        if s.current.is_some() {
+            self.publish(s, peer_on, publish);
+        }
+    }
+
+    /// No paired peer any more: its history goes with it.
+    pub fn forget(&self) {
+        let mut s = self.lock();
+        s.current = None;
+        s.tracker = Tracker::new(s.policy);
+        s.off_reason = None;
+        s.suspect = false;
+        s.next = None;
+    }
+
+    fn publish(
+        &self,
+        mut s: MutexGuard<'_, FeedState>,
+        peer_on: impl FnOnce() -> bool,
+        publish: impl FnOnce(PeerStatus),
+    ) {
+        let Some((name, link)) = s.current.clone() else {
+            return;
+        };
+        let peer_on = peer_on();
         if peer_on {
             s.off_reason = None;
         }
@@ -180,13 +243,13 @@ impl Feed {
         };
         let (connection, next) = s.tracker.observe(&seen, Instant::now());
         s.next = next;
-        drop(s);
-        self.changed.notify_one();
-        PeerStatus::Paired {
+        publish(PeerStatus::Paired {
             name,
             link,
             connection,
-        }
+        });
+        drop(s);
+        self.changed.notify_one();
     }
 
     /// The reason the peer watch gave for considering the other machine off.
@@ -347,11 +410,19 @@ mod tests {
         );
     }
 
+    /// Sets the link through the feed and returns what it published.
+    fn set(feed: &Feed, name: &str, link: Option<Link>, on: bool) -> PeerStatus {
+        let mut out = None;
+        feed.set(name.into(), link, || on, |s| out = Some(s));
+        out.expect("a paired peer always publishes")
+    }
+
     #[test]
     fn feed_reports_the_reason_until_the_peer_is_on_again() {
         let feed = Feed::default();
+        set(&feed, "PC", None, false);
         feed.peer_lost("asleep".into());
-        let s = feed.status("PC".into(), None, false);
+        let s = set(&feed, "PC", None, false);
         assert!(matches!(
             s,
             PeerStatus::Paired {
@@ -361,12 +432,12 @@ mod tests {
                 ..
             }
         ));
-        let s = feed.status("PC".into(), Some(Link::Usb4), true);
+        let s = set(&feed, "PC", Some(Link::Usb4), true);
         let PeerStatus::Paired { connection, .. } = s else {
             panic!("paired expected");
         };
         assert_eq!(connection, Connection::Connected { link: Link::Usb4 });
-        let s = feed.status("PC".into(), None, false);
+        let s = set(&feed, "PC", None, false);
         assert!(matches!(
             s,
             PeerStatus::Paired {
@@ -376,6 +447,88 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_peer_turned_on_again_starts_reconnecting_not_lost() {
+        let mut t = Tracker::new(Policy::default());
+        let base = Instant::now();
+        t.observe(&seen(Some(Link::Usb4)), base);
+        let off = Seen {
+            link: None,
+            suspect: false,
+            peer_on: false,
+            off_reason: None,
+        };
+        t.observe(&off, at(base, 1_000));
+        // An hour off, then woken: it is coming back, not lost for an hour.
+        let (c, _) = t.observe(&seen(None), at(base, 3_600_000));
+        assert_eq!(c, Connection::Reconnecting);
+        let (c, _) = t.observe(&seen(None), at(base, 3_600_000 + 9_000));
+        assert_eq!(c, Connection::Reconnecting);
+    }
+
+    #[test]
+    fn a_new_peer_starts_without_the_old_ones_history() {
+        let feed = Feed::default();
+        set(&feed, "PC", Some(Link::Usb4), true);
+        feed.peer_lost("asleep".into());
+        set(&feed, "PC", None, false);
+        // Paired with another machine: nothing held from the old one, no old reason.
+        let s = set(&feed, "Laptop", None, true);
+        let PeerStatus::Paired { connection, .. } = s else {
+            panic!("paired expected");
+        };
+        assert_eq!(connection, Connection::Reconnecting);
+        // Forgotten: a refresh publishes nothing.
+        feed.forget();
+        let mut published = false;
+        feed.refresh(|| true, |_| published = true);
+        assert!(!published);
+    }
+
+    #[test]
+    fn a_refresh_never_publishes_an_older_link() {
+        // The race of the review: a refresh that read `None` must not publish after the
+        // network set `Some`. Both go through the feed, so the last published is the last set.
+        let feed = Arc::new(Feed::default());
+        let last = Arc::new(Mutex::new(None::<PeerStatus>));
+        let refresher = {
+            let (feed, last) = (feed.clone(), last.clone());
+            std::thread::spawn(move || {
+                for _ in 0..20_000 {
+                    feed.refresh(|| true, |s| *last.lock().unwrap() = Some(s));
+                }
+            })
+        };
+        for i in 0..20_000 {
+            let link = (i % 2 == 0).then_some(Link::Usb4);
+            feed.set(
+                "PC".into(),
+                link,
+                || true,
+                |s| *last.lock().unwrap() = Some(s),
+            );
+        }
+        feed.set(
+            "PC".into(),
+            Some(Link::Usb4),
+            || true,
+            |s| *last.lock().unwrap() = Some(s),
+        );
+        refresher.join().unwrap();
+        let got = last.lock().unwrap().clone();
+        assert!(
+            matches!(
+                got,
+                Some(PeerStatus::Paired {
+                    link: Some(Link::Usb4),
+                    connection: Connection::Connected { .. },
+                    ..
+                })
+            ),
+            "{got:?}"
+        );
     }
 
     /// One step: the link is up or down for `ms`.
