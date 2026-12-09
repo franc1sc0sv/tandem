@@ -346,7 +346,11 @@ async fn install_here(app: &AppHandle, target: &Version) -> Result<(), String> {
         .download_and_install(|_, _| {}, || {})
         .await
         .map_err(|e| format!("could not install: {e}"))?;
-    // On Windows the installer already closed the app; on macOS it must be restarted.
+    // On Windows the installer already closed the app; on macOS it must be restarted. The new
+    // UI starts before this one exits: it takes the place instead of showing this window (T-368).
+    if let Some(place) = app.try_state::<crate::single_instance::Place>() {
+        place.release();
+    }
     app.restart();
 }
 

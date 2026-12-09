@@ -29,6 +29,7 @@ use crate::launch_agent::{Report, ReviveGate};
 use crate::session::{self, Action, ActionResult, Handle, Notice, Sink, Snapshot};
 use crate::setup::{self, Permission, SetupView};
 use crate::shortcuts::{self, Bindings, ShortcutAction, Shortcuts, ShortcutsView};
+use crate::single_instance::{self, Instance};
 use crate::status;
 use crate::tray::{self, Area, MenuView};
 use crate::update::UpdateView;
@@ -749,9 +750,62 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Takes the UI's place for this user (T-368). `None`: another UI runs and was asked to show
+/// its window, so this one exits. Without a data directory or lock the UI starts anyway.
+fn claim_instance() -> Option<Option<single_instance::Primary>> {
+    let dir = match Paths::resolve(None, None) {
+        Ok(paths) => paths.data_dir,
+        Err(e) => {
+            eprintln!("tandem-ui: no data directory, cannot check for another UI: {e}");
+            return Some(None);
+        }
+    };
+    if let Err(e) = tandemd::paths::create_private_dir(&dir) {
+        eprintln!("tandem-ui: could not create {}: {e}", dir.display());
+        return Some(None);
+    }
+    match single_instance::claim(&dir) {
+        Ok(Instance::First(primary)) => Some(Some(primary)),
+        Ok(Instance::Second(Ok(()))) => {
+            eprintln!("tandem-ui: Tandem is already open; showed its window");
+            None
+        }
+        Ok(Instance::Second(Err(e))) => {
+            eprintln!(
+                "tandem-ui: Tandem is already open but did not answer ({e}); not opening a second one"
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!("tandem-ui: {e}");
+            Some(None)
+        }
+    }
+}
+
 pub fn run() -> Result<(), tauri::Error> {
+    let Some(primary) = claim_instance() else {
+        return Ok(());
+    };
     let app = tauri::Builder::default()
-        .setup(setup)
+        .setup(move |app| {
+            // The bundle's Info.plist says `LSUIElement` so that `tandemd` never shows in the
+            // Dock (T-368): the UI is the one regular app of the bundle.
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Regular);
+            if let Some(primary) = primary {
+                let handle = app.handle().clone();
+                match primary.serve(move || show_main(&handle)) {
+                    Ok(place) => {
+                        app.manage(place);
+                    }
+                    Err(e) => {
+                        eprintln!("tandem-ui: a second launch will not show this window: {e}");
+                    }
+                }
+            }
+            setup(app)
+        })
         .on_window_event(on_window_event)
         .invoke_handler(tauri::generate_handler![
             agent_snapshot,

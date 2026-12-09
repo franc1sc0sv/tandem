@@ -50,6 +50,9 @@ fail() { echo "bundle.sh: $*" >&2; exit 1; }
 "$app/Contents/MacOS/tandem" --version
 /usr/libexec/PlistBuddy -c 'Print :NSLocalNetworkUsageDescription' "$app/Contents/Info.plist" >/dev/null \
   || fail "Info.plist without NSLocalNetworkUsageDescription"
+# Every process of the bundle starts with no Dock icon; only the UI becomes a regular app (T-368).
+[ "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$app/Contents/Info.plist")" = true ] \
+  || fail "Info.plist without LSUIElement: tandemd would show a second Tandem in the Dock"
 codesign --verify --deep --strict --verbose=2 "$app"
 codesign --display --verbose=2 "$app" 2>&1 | grep -E '^(Identifier|Authority|Signature)=' || true
 # What TCC stores for the permissions (T-348): ad hoc gives `cdhash H"..."`, a new one per build.

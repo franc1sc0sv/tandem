@@ -27,8 +27,8 @@ use objc2_app_kit::{
 };
 use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGMouseButton};
 use objc2_foundation::{
-    NSAppleEventDescriptor, NSAppleEventManager, NSArray, NSObject, NSObjectProtocol, NSPoint,
-    NSRect, NSSize, NSString, NSURL,
+    NSAppleEventDescriptor, NSAppleEventManager, NSArray, NSNotification, NSObject,
+    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
 };
 use tokio::sync::oneshot;
 
@@ -65,6 +65,14 @@ pub fn become_accessory() {
     if let Some(mtm) = MainThreadMarker::new() {
         NSApplication::sharedApplication(mtm)
             .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    }
+}
+
+fn stay_accessory(mtm: MainThreadMarker) {
+    let app = NSApplication::sharedApplication(mtm);
+    if app.activationPolicy() != NSApplicationActivationPolicy::Accessory {
+        tracing::warn!("tandemd was not an accessory app: no Dock icon for it (T-368)");
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     }
 }
 
@@ -110,6 +118,19 @@ define_class!(
     // SAFETY: `AppDelegate` only implements methods with the `NSApplicationDelegate` signature
     // and lives on the main thread (`MainThreadOnly`), as the protocol requires.
     unsafe impl NSApplicationDelegate for AppDelegate {
+        /// The policy again, now that AppKit is launching: set only before `run`, the agent still
+        /// checked in as a regular "Tandem" with its own Dock icon (T-368). `LSUIElement` in the
+        /// bundle's `Info.plist` covers the time before this.
+        #[unsafe(method(applicationWillFinishLaunching:))]
+        fn will_finish_launching(&self, _notification: &NSNotification) {
+            stay_accessory(self.mtm());
+        }
+
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _notification: &NSNotification) {
+            stay_accessory(self.mtm());
+        }
+
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
             let request = current_quit_request();

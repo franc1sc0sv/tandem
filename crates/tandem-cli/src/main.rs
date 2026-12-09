@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use anyhow::Context as _;
 use tandem_cli::api::{Api, Context};
 use tandem_cli::cli::{self, Command, Parsed};
-use tandem_cli::{mcp, render};
+use tandem_cli::{mcp, parent, render};
 use tandem_proto::{ClientKind, Peer};
 use tandemd::ipc;
 use tandemd::paths::Paths;
@@ -40,14 +40,18 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match rt.block_on(run(parsed)) {
+    let code = match rt.block_on(run(parsed)) {
         Ok(code) => code,
         Err(e) => {
             // In `tandem mcp` stdout is the protocol: errors always go to stderr.
             eprintln!("tandem: {e:#}");
             ExitCode::FAILURE
         }
-    }
+    };
+    // Tokio reads stdin on a blocking thread, and dropping the runtime waits for it: a read
+    // still pending (the MCP ended for another reason) would keep the process alive (T-368).
+    rt.shutdown_background();
+    code
 }
 
 async fn run(parsed: Parsed) -> anyhow::Result<ExitCode> {
@@ -75,8 +79,15 @@ async fn run(parsed: Parsed) -> anyhow::Result<ExitCode> {
     let mut api = Api::new(client, ctx);
     match parsed.command {
         Command::Mcp => {
+            // Ends with its client: stdin closing, or the client dying with stdin left open (T-368).
+            let parent = parent::parent_id();
             let stdin = BufReader::new(tokio::io::stdin());
-            mcp::serve(&mut api, stdin, tokio::io::stdout()).await?;
+            tokio::select! {
+                served = mcp::serve(&mut api, stdin, tokio::io::stdout()) => served?,
+                () = parent::until_orphaned(parent, || parent::parent_id().unwrap_or(0), parent::EVERY) => {
+                    eprintln!("tandem: the MCP client is gone; exiting");
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Tool { name, args } => tool(&mut api, name, &args, parsed.json).await,
