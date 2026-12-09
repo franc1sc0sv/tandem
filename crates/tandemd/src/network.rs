@@ -1009,6 +1009,9 @@ async fn supervise(
                 })
             });
             let active = current.as_ref().map(|a| a.kind);
+            let suspect = links
+                .as_ref()
+                .is_some_and(|l| active_is_suspect(&l.borrow()));
             active_link.publish(current);
             // Each healthy path, to measure its bandwidth even if it is not the active one (T-102).
             agent.set_path_conns(
@@ -1042,6 +1045,7 @@ async fn supervise(
                 *r = up;
                 changed
             });
+            agent.connection_feed().set_suspect(suspect);
             agent.set_peer_link(name.clone(), active.map(link_of));
             tokio::select! {
                 changed = changed(&mut links) => {
@@ -1609,9 +1613,52 @@ impl PeerLink for ManagedPeer {
     }
 }
 
+/// The active link answers late (T-365's suspect): the UI shows it as degraded (T-371).
+fn active_is_suspect<H>(snap: &tandem_link::manager::Snapshot<H>) -> bool {
+    snap.active
+        .as_ref()
+        .is_some_and(|a| snap.links.iter().any(|l| l.kind == a.kind && l.suspect))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_late_active_link_is_suspect() {
+        use tandem_link::manager::{LinkStatus, Snapshot};
+        let addr: SocketAddr = "10.0.0.2:7000".parse().unwrap();
+        let status = |kind, suspect| LinkStatus {
+            kind,
+            addr,
+            rtt: Some(Duration::from_millis(1)),
+            suspect,
+        };
+        let snap = |active: Option<LinkKind>, links: Vec<LinkStatus>| Snapshot {
+            active: active.map(|kind| tandem_link::manager::ActiveLink {
+                kind,
+                addr,
+                handle: (),
+            }),
+            links,
+            handles: BTreeMap::new(),
+        };
+        // The active link answers late: the UI says so subtly (T-371).
+        assert!(active_is_suspect(&snap(
+            Some(LinkKind::Usb4),
+            vec![status(LinkKind::Usb4, true), status(LinkKind::Wifi, false)]
+        )));
+        // A late backup does not matter while the active one answers.
+        assert!(!active_is_suspect(&snap(
+            Some(LinkKind::Usb4),
+            vec![status(LinkKind::Usb4, false), status(LinkKind::Wifi, true)]
+        )));
+        // Without an active link there is nothing to call suspect.
+        assert!(!active_is_suspect(&snap(
+            None,
+            vec![status(LinkKind::Usb4, true)]
+        )));
+    }
 
     /// T-291: a rejection right after pairing here is the other side still saving the pairing;
     /// from a peer on disk, or once the other accepted this side, it means it forgot this one.
