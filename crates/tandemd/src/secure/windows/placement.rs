@@ -1,7 +1,8 @@
 //! The placement pipe (T-370, [`crate::secure::placement`]): the helper's thread on the
 //! `Default` desktop that places windows, and the agent's connector. Same DACL, first-instance
 //! and LocalSystem checks as the input pipe ([`super::pipe`]); on top of them the helper serves
-//! only `tandemd.exe` of its own session, and for at most [`CLIENT_LIMIT`].
+//! only `tandemd.exe` of its own session, and for at most
+//! [`CLIENT_LIMIT`](crate::secure::placement::CLIENT_LIMIT).
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -26,8 +27,8 @@ use super::desktop::attach_default;
 use super::pipe::{Descriptor, HELPER_SDDL, create_pipe, server_is_system, wait_client};
 use super::{Owned, current_session, win_err};
 use crate::secure::placement::{
-    CLIENT_LIMIT, FramedPlacement, PlacementConnector, PlacementLink, PlacementServer,
-    client_is_agent, client_overdue, placement_pipe_name,
+    FramedPlacement, PlacementConnector, PlacementLink, PlacementServer, client_is_agent,
+    client_overdue, placement_pipe_name,
 };
 
 /// Starts the helper's placement thread; a failure only costs the elevated windows' rescue.
@@ -79,7 +80,8 @@ fn this_thread() -> io::Result<Owned> {
         .map_err(win_err)
 }
 
-/// Cuts a client that stays longer than [`CLIENT_LIMIT`]: its blocking read is cancelled, so a
+/// Cuts a client that stays longer than
+/// [`CLIENT_LIMIT`](crate::secure::placement::CLIENT_LIMIT): its blocking read is cancelled, so a
 /// process that connects and says nothing cannot keep the pipe from the agent.
 fn watchdog(thread: Owned, since: Arc<Mutex<Option<Instant>>>) {
     loop {
