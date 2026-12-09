@@ -304,8 +304,24 @@ impl<C: Capture> ServerDriver<C> {
         end
     }
 
+    /// Serves the session and, however it ends, tells the client if a path is left: a client
+    /// that only saw the stream go quiet would keep what is held until its grace runs out.
     async fn serve(
         &mut self,
+        first: Path,
+        paths: &mut impl Paths,
+        grace: Grace,
+        stop: impl Future<Output = ()>,
+    ) -> SessionEnd {
+        let mut wire = Wire::new(grace);
+        let end = self.serve_on(&mut wire, first, paths, grace, stop).await;
+        wire.bye().await;
+        end
+    }
+
+    async fn serve_on(
+        &mut self,
+        wire: &mut Wire,
         first: Path,
         paths: &mut impl Paths,
         grace: Grace,
@@ -335,7 +351,6 @@ impl<C: Capture> ServerDriver<C> {
             publish(locked, session.is_locked());
             publish(held, session.button_held());
         };
-        let mut wire = Wire::new(grace);
         // The first path, before anything goes out: the client learns the session from it.
         if let Err(e) = wire.attach(first, session).await {
             return e;
@@ -352,7 +367,7 @@ impl<C: Capture> ServerDriver<C> {
             outs = session.set_layout(rx.borrow_and_update().clone());
         }
         outs.extend(session.start());
-        apply(session, capture, &mut wire, outs).await;
+        apply(session, capture, wire, outs).await;
         sync(session);
         publish_cursor(cursor, session);
 
@@ -375,13 +390,9 @@ impl<C: Capture> ServerDriver<C> {
                 tracing::warn!(kept = wire.outbox.len(), "the client confirms nothing");
                 return SessionEnd::Silent;
             }
-            let deadline = wire.deadline;
             tokio::select! {
                 biased;
-                () = &mut stop => {
-                    wire.bye().await;
-                    return SessionEnd::Stopped;
-                }
+                () = &mut stop => return SessionEnd::Stopped,
                 Some(on) = lock_rx.recv() => {
                     session.set_locked(on);
                     sync(session);
@@ -403,7 +414,7 @@ impl<C: Capture> ServerDriver<C> {
                             send_hist.record(now_us().saturating_sub(d.t_us));
                         }
                     }
-                    apply(session, capture, &mut wire, outs).await;
+                    apply(session, capture, wire, outs).await;
                     sync(session);
                     publish_cursor(cursor, session);
                     resync.as_mut().reset(Instant::now() + cfg.resync_idle);
@@ -414,7 +425,7 @@ impl<C: Capture> ServerDriver<C> {
                             silence.as_mut().reset(Instant::now() + grace.silence);
                             // What went out over the old path as movement may not have arrived.
                             let outs = session.resync();
-                            apply(session, capture, &mut wire, outs).await;
+                            apply(session, capture, wire, outs).await;
                         }
                         Err(e) => tracing::warn!("input: the new path failed at once: {e}"),
                     },
@@ -427,6 +438,8 @@ impl<C: Capture> ServerDriver<C> {
                         match msg {
                             StreamMsg::Heartbeat(b) => beats.incoming(b, now_us()),
                             StreamMsg::Ack(n) => wire.outbox.ack(n),
+                            // The client ended on purpose (its role changed, the agent quits).
+                            StreamMsg::Bye => return TransportError::ControlClosed.into(),
                             StreamMsg::Latency(l) => {
                                 let send = send_hist.take();
                                 tracing::info!(
@@ -444,20 +457,20 @@ impl<C: Capture> ServerDriver<C> {
                             _ => {}
                         }
                     }
-                    Ok(None) => wire.lose(TransportError::ControlClosed.into()),
+                    // A stream closed cleanly is the client going away, not a broken path: the
+                    // client never closes the stream of the path the server is on otherwise.
+                    Ok(None) => return TransportError::ControlClosed.into(),
                     Err(e) => wire.lose(e.into()),
                 },
                 _ = heartbeat.tick() => {
                     let beat = StreamMsg::Heartbeat(beats.outgoing(now_us()));
                     wire.send_unnumbered(&beat).await;
                 }
-                () = &mut silence => return SessionEnd::Silent,
-                () = sleep_until_opt(deadline) => {
-                    return wire.lost.take().unwrap_or(SessionEnd::Silent);
-                }
+                // Nothing heard for the whole grace, with or without a path.
+                () = &mut silence => return wire.lost.take().unwrap_or(SessionEnd::Silent),
                 () = &mut resync, if session.needs_resync() => {
                     let outs = session.resync();
-                    apply(session, capture, &mut wire, outs).await;
+                    apply(session, capture, wire, outs).await;
                 }
                 () = sleep_until_opt(cursor.as_ref().and_then(CursorFeed::next_due)) => {
                     flush_cursor(cursor, session);
@@ -465,7 +478,7 @@ impl<C: Capture> ServerDriver<C> {
                 layout = next_layout(layouts) => match layout {
                     Some(l) => {
                         let outs = session.set_layout(l);
-                        apply(session, capture, &mut wire, outs).await;
+                        apply(session, capture, wire, outs).await;
                         sync(session);
                         publish_cursor(cursor, session);
                     }
@@ -523,9 +536,10 @@ struct Wire {
     /// The epoch of the next path.
     epoch: u32,
     path: Option<Path>,
+    /// The previous path, open until the next switch.
+    retired: Option<Path>,
     outbox: Outbox,
     lost: Option<SessionEnd>,
-    deadline: Option<Instant>,
 }
 
 impl Wire {
@@ -535,9 +549,9 @@ impl Wire {
             id: session_id(),
             epoch: 0,
             path: None,
+            retired: None,
             outbox: Outbox::default(),
             lost: None,
-            deadline: None,
         }
     }
 
@@ -563,9 +577,9 @@ impl Wire {
             );
         }
         self.epoch += 1;
-        self.path = Some(path);
+        // The old one stays open until the next switch: the client may still be reading it.
+        self.retired = self.path.replace(path);
         self.lost = None;
-        self.deadline = None;
         Ok(())
     }
 
@@ -581,7 +595,6 @@ impl Wire {
             );
         }
         self.lost = Some(why);
-        self.deadline = Some(Instant::now() + self.grace.pathless);
     }
 
     /// The end, if without a path there is nothing to wait for.
@@ -942,9 +955,24 @@ impl<I: Injector> ClientDriver<I> {
         end
     }
 
+    /// Serves the session and, however it ends, tells the server if a path is left: otherwise
+    /// it would keep the keyboard and mouse captured for the other machine until its grace ran out.
     async fn serve(
         &mut self,
         first: Path,
+        paths: &mut impl Paths,
+        grace: Grace,
+        stop: impl Future<Output = ()>,
+    ) -> SessionEnd {
+        let mut wire = ClientWire::new(grace, first);
+        let end = self.serve_on(&mut wire, paths, grace, stop).await;
+        wire.bye().await;
+        end
+    }
+
+    async fn serve_on(
+        &mut self,
+        wire: &mut ClientWire,
         paths: &mut impl Paths,
         grace: Grace,
         stop: impl Future<Output = ()>,
@@ -961,7 +989,6 @@ impl<I: Injector> ClientDriver<I> {
             cfg,
         } = self;
         tokio::pin!(stop);
-        let mut wire = ClientWire::new(grace, first);
         session.new_path();
         let mut more = true;
         let mut acked = 0u64;
@@ -990,7 +1017,6 @@ impl<I: Injector> ClientDriver<I> {
             if let Some(end) = wire.over(more) {
                 return end;
             }
-            let deadline = wire.deadline;
             tokio::select! {
                 biased;
                 () = &mut stop => return SessionEnd::Stopped,
@@ -1081,10 +1107,8 @@ impl<I: Injector> ClientDriver<I> {
                         wire.send(&StreamMsg::Latency(l)).await;
                     }
                 }
-                () = &mut silence => return SessionEnd::Silent,
-                () = sleep_until_opt(deadline) => {
-                    return wire.lost.take().unwrap_or(SessionEnd::Silent);
-                }
+                // Nothing heard for the whole grace, with or without a path.
+                () = &mut silence => return wire.lost.take().unwrap_or(SessionEnd::Silent),
                 () = sleep_until_opt(cursor.as_ref().and_then(CursorFeed::next_due)) => {
                     flush_client_cursor(cursor, session);
                 }
@@ -1126,8 +1150,9 @@ struct ClientWire {
     grace: Grace,
     stream: Option<ControlStream>,
     conn: Option<Connection>,
+    /// The previous path's stream, open until the next switch.
+    retired: Option<ControlStream>,
     lost: Option<SessionEnd>,
-    deadline: Option<Instant>,
 }
 
 impl ClientWire {
@@ -1136,16 +1161,17 @@ impl ClientWire {
             grace,
             stream: Some(first.stream),
             conn: Some(first.conn),
+            retired: None,
             lost: None,
-            deadline: None,
         }
     }
 
     fn set(&mut self, path: Path) {
-        self.stream = Some(path.stream);
+        // The old stream is kept, not closed: a clean close is how the client says it left,
+        // and the server may still be reading it until it handles its own switch.
+        self.retired = self.stream.replace(path.stream);
         self.conn = Some(path.conn);
         self.lost = None;
-        self.deadline = None;
     }
 
     /// The current path broke: the session waits for another one.
@@ -1161,7 +1187,6 @@ impl ClientWire {
             );
         }
         self.lost = Some(why);
-        self.deadline = Some(Instant::now() + self.grace.pathless);
     }
 
     fn over(&mut self, more: bool) -> Option<SessionEnd> {
@@ -1177,6 +1202,14 @@ impl ClientWire {
         };
         if let Err(e) = stream.send(msg).await {
             self.lose(e.into());
+        }
+    }
+
+    /// The client ends on purpose: the server gives the input back at once.
+    async fn bye(&mut self) {
+        if let Some(stream) = self.stream.as_mut() {
+            let _ = time::timeout(BYE_WAIT, stream.send(&StreamMsg::Bye)).await;
+            let _ = stream.finish();
         }
     }
 }

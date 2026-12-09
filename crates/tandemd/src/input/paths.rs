@@ -2,6 +2,13 @@
 //! link and hands each new one, with its stream already open, to the session's driver, which
 //! moves to it without ending. Whatever changes the link (a switch, a reconnect of the same
 //! link with another connection) is a new path; the session does not need to know which.
+//!
+//! A *suspect* link (T-365: late Pongs, connection kept) is not a change: the manager keeps
+//! it active while there is nowhere better, so no stream is opened and the session waits on
+//! the same connection. Only a switch to a healthy link, or the redial after the manager
+//! declares the link dead, brings a new path; the session's grace
+//! ([`HealthConfig::session_grace`](tandem_link::manager::HealthConfig::session_grace)) is
+//! longer than that redial.
 
 use std::fmt::Display;
 use std::future::Future;

@@ -121,6 +121,14 @@ impl HealthConfig {
         self.backup_patience.max(self.drop_after())
     }
 
+    /// How long a session over these links (input, clipboard, T-366) waits without hearing
+    /// the other side before it ends: the time this manager takes to declare a link dead
+    /// plus a margin to dial it again (two backup pings and one connection timeout). Shorter,
+    /// the session would end at the very moment the manager hands it the redialled path.
+    pub fn session_grace(&self) -> Duration {
+        self.dead_limit() + self.ping_interval * 2 + self.connect_timeout
+    }
+
     /// How long a link goes without an answer before its connection is closed.
     fn dead_limit(&self) -> Duration {
         self.dead_after.max(self.backup_suspect_after())

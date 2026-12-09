@@ -41,7 +41,7 @@ impl PeerTrust for Only {
     }
 }
 
-/// The real `dead_after` (10 s): the outage tests use the same times as the desk.
+/// The real grace (`HealthConfig::session_grace`, 13 s): the outage tests use the desk's times.
 fn cfg() -> SessionConfig {
     SessionConfig {
         heartbeat_interval: Duration::from_millis(50),
@@ -49,7 +49,8 @@ fn cfg() -> SessionConfig {
         resync_idle: Duration::from_millis(20),
         resync_every: 8,
         latency_every: Duration::from_millis(250),
-        dead_after: Duration::from_secs(10),
+        // The real one: the link manager's `dead_after` plus a redial.
+        dead_after: SessionConfig::default().dead_after,
     }
 }
 
@@ -161,8 +162,8 @@ async fn link() -> Link {
 struct Active(&'static str, Connection);
 
 struct Desk {
-    /// What the link manager says is active.
-    active: watch::Sender<Option<Active>>,
+    /// What the link manager says is active (`None`: the real manager drives it).
+    active: Option<watch::Sender<Option<Active>>>,
     events: mpsc::UnboundedSender<Captured>,
     injected: watch::Receiver<Vec<InputEvent>>,
     focus: watch::Receiver<Vec<bool>>,
@@ -172,6 +173,7 @@ struct Desk {
     /// Input streams the client accepted (one per path).
     accepted: Arc<AtomicUsize>,
     stop_server: oneshot::Sender<()>,
+    stop_client: oneshot::Sender<()>,
     server: JoinHandle<(ServerDriver<FakeCapture>, SessionEnd)>,
     client: JoinHandle<(ClientDriver<FakeInjector>, SessionEnd)>,
     _tasks: Vec<JoinHandle<()>>,
@@ -180,6 +182,38 @@ struct Desk {
 /// Both agents, with `links` available and the first one active.
 fn desk(links: &[(&'static str, &Link)]) -> Desk {
     let (active, active_rx) = watch::channel(Some(Active(links[0].0, links[0].1.server.clone())));
+    // The client's inbox: every input stream any link brings.
+    let (inbox_tx, inbox) = mpsc::unbounded_channel();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+    for (_, l) in links {
+        let (conn, tx, n) = (l.client.clone(), inbox_tx.clone(), accepted.clone());
+        tasks.push(tokio::spawn(async move {
+            let hello = Hello::new(Peer::Agent(Machine::A));
+            while let Ok((stream, _)) = conn.accept_control(&hello).await {
+                n.fetch_add(1, Ordering::SeqCst);
+                let path = Path {
+                    conn: conn.clone(),
+                    stream,
+                };
+                if tx.send(path).is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+    agents(Some(active), active_rx, inbox, accepted, tasks)
+}
+
+/// The two drivers: the server follows `active_rx` like `tandemd`; the client takes each
+/// stream from `inbox`.
+fn agents(
+    active: Option<watch::Sender<Option<Active>>>,
+    active_rx: watch::Receiver<Option<Active>>,
+    mut inbox: mpsc::UnboundedReceiver<Path>,
+    accepted: Arc<AtomicUsize>,
+    mut tasks: Vec<JoinHandle<()>>,
+) -> Desk {
     let (paths_tx, mut paths) = mpsc::unbounded_channel();
     let hello = Hello::new(Peer::Agent(Machine::B));
     let follower = tokio::spawn(follow_links(
@@ -197,26 +231,7 @@ fn desk(links: &[(&'static str, &Link)]) -> Desk {
         Duration::from_millis(100),
         Duration::from_secs(1),
     ));
-    // The client's inbox: every input stream any link brings.
-    let (inbox_tx, mut inbox) = mpsc::unbounded_channel();
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let mut tasks = vec![follower];
-    for (_, l) in links {
-        let (conn, tx, n) = (l.client.clone(), inbox_tx.clone(), accepted.clone());
-        tasks.push(tokio::spawn(async move {
-            let hello = Hello::new(Peer::Agent(Machine::A));
-            while let Ok((stream, _)) = conn.accept_control(&hello).await {
-                n.fetch_add(1, Ordering::SeqCst);
-                let path = Path {
-                    conn: conn.clone(),
-                    stream,
-                };
-                if tx.send(path).is_err() {
-                    return;
-                }
-            }
-        }));
-    }
+    tasks.push(follower);
 
     let capture = FakeCapture::new();
     let grabs = capture.calls();
@@ -238,9 +253,12 @@ fn desk(links: &[(&'static str, &Link)]) -> Desk {
     let injected = injector.events();
     let focus = injector.focus();
     let mut client = ClientDriver::new(ClientSession::new(mac_screens()), injector, cfg());
+    let (stop_client, client_stopped) = oneshot::channel::<()>();
     let client = tokio::spawn(async move {
         let end = client
-            .run_paths(None, &mut inbox, std::future::pending())
+            .run_paths(None, &mut inbox, async {
+                let _ = client_stopped.await;
+            })
             .await;
         (client, end)
     });
@@ -253,6 +271,7 @@ fn desk(links: &[(&'static str, &Link)]) -> Desk {
         up,
         accepted,
         stop_server,
+        stop_client,
         server,
         client,
         _tasks: tasks,
@@ -271,8 +290,9 @@ impl Desk {
     /// Switches the active link and waits for the client to get the new path.
     async fn switch(&mut self, name: &'static str, l: &Link) {
         let before = self.accepted.load(Ordering::SeqCst);
-        self.active
-            .send_replace(Some(Active(name, l.server.clone())));
+        if let Some(active) = &self.active {
+            active.send_replace(Some(Active(name, l.server.clone())));
+        }
         within(async {
             while self.accepted.load(Ordering::SeqCst) == before {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -510,4 +530,186 @@ async fn datagrams_from_the_old_path_are_dropped_after_the_switch() {
         .await;
     let _ = d.stop_server.send(());
     let _ = within(d.server).await;
+}
+
+/// Review of #238: a server session that ends for any reason (here the capture closes) says
+/// `Bye`, and the client releases at once instead of keeping the key for the whole grace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_ends_makes_the_client_release_at_once() {
+    let usb4 = link().await;
+    let mut d = desk(&[("usb4", &usb4)]);
+    d.cross_and_hold().await;
+    drop(std::mem::replace(
+        &mut d.events,
+        mpsc::unbounded_channel().0,
+    ));
+    let t0 = std::time::Instant::now();
+    let Desk {
+        server,
+        client,
+        injected,
+        ..
+    } = d;
+    let (_, end) = within(server).await.unwrap();
+    assert!(matches!(end, SessionEnd::CaptureClosed), "{end}");
+    let (_, end) = within(client).await.unwrap();
+    assert!(matches!(end, SessionEnd::Link(_)), "{end}");
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    let events = injected.borrow().clone();
+    assert!(held(&events).is_empty(), "{events:?}");
+    assert_eq!(count(&events, key(0x16, KeyState::Released)), 1);
+    assert_eq!(count(&events, button(KeyState::Released)), 1);
+}
+
+/// Review of #238: a client that ends on purpose says `Bye`; the server gives the keyboard and
+/// mouse back at once instead of keeping them captured for the whole grace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_ends_gives_the_input_back_at_once() {
+    let usb4 = link().await;
+    let mut d = desk(&[("usb4", &usb4)]);
+    d.cross_and_hold().await;
+    let t0 = std::time::Instant::now();
+    let _ = d.stop_client.send(());
+    let (server, end) = within(d.server).await.unwrap();
+    assert!(matches!(end, SessionEnd::Link(_)), "{end}");
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    assert!(!server.capture().grabbed());
+    let (_, end) = within(d.client).await.unwrap();
+    assert!(matches!(end, SessionEnd::Stopped), "{end}");
+    assert!(held(&d.injected.borrow()).is_empty());
+}
+
+/// Review of #238, with develop's real link manager (T-365): the only link goes silent. While
+/// it is suspect the manager keeps its connection and the session stays on it (no new path);
+/// at `dead_after` the manager closes it and dials again, and the session, whose grace is
+/// longer, moves to the redialled connection with the key and the button still held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_session_survives_the_managers_dead_link_and_redial() {
+    use tandem_link::manager::{HealthConfig, LinkCandidate, LinkKind, LinkManager, QuicProber};
+    use tandem_proto::ControlMsg;
+
+    let pc = Identity::from_seed([2; 32]);
+    let mac = Identity::from_seed([1; 32]);
+    let pc_ep = Arc::new(Endpoint::bind(LOOPBACK, &pc, Arc::new(Only(mac.public_key()))).unwrap());
+    let mac_ep = Endpoint::bind(LOOPBACK, &mac, Arc::new(Only(pc.public_key()))).unwrap();
+    let relay = Relay::new(mac_ep.local_addr().unwrap()).await;
+
+    // The Mac: answers the manager's pings (greeted as `Ui` in this test) and hands every
+    // input stream to the client.
+    let (inbox_tx, inbox) = mpsc::unbounded_channel();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let n = accepted.clone();
+    let mac_task = tokio::spawn(async move {
+        while let Some(Ok(conn)) = mac_ep.accept().await {
+            let (tx, n) = (inbox_tx.clone(), n.clone());
+            tokio::spawn(async move {
+                let hello = Hello::new(Peer::Agent(Machine::A));
+                while let Ok((mut stream, theirs)) = conn.accept_control(&hello).await {
+                    if theirs.peer == Peer::Ui {
+                        tokio::spawn(async move {
+                            while let Ok(Some(ControlMsg::Ping { nonce })) =
+                                stream.recv::<ControlMsg>().await
+                            {
+                                if stream.send(&ControlMsg::Pong { nonce }).await.is_err() {
+                                    return;
+                                }
+                            }
+                        });
+                    } else {
+                        n.fetch_add(1, Ordering::SeqCst);
+                        let path = Path {
+                            conn: conn.clone(),
+                            stream,
+                        };
+                        if tx.send(path).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // The PC: the real manager over the relay, and its active link as `tandemd` sees it.
+    let health = HealthConfig::default();
+    assert!(cfg().dead_after > health.dead_after + health.ping_interval);
+    let prober = QuicProber::new(pc_ep.clone(), Hello::new(Peer::Ui));
+    let candidates = [LinkCandidate {
+        kind: LinkKind::Usb4,
+        addr: relay.addr,
+    }];
+    let (manager, _events) = LinkManager::spawn(&candidates, prober, health).unwrap();
+    let mut snapshots = manager.watch();
+    let (active_tx, active_rx) = watch::channel::<Option<Active>>(None);
+    let forward = tokio::spawn(async move {
+        loop {
+            let active = snapshots
+                .borrow_and_update()
+                .active
+                .clone()
+                .map(|l| Active("usb4", l.handle));
+            active_tx.send_if_modified(|cur| {
+                let same = match (cur.as_ref(), active.as_ref()) {
+                    (Some(a), Some(b)) => a.1.id() == b.1.id(),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same {
+                    *cur = active;
+                }
+                !same
+            });
+            if snapshots.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut wait_active = active_rx.clone();
+    within(wait_active.wait_for(|a| a.is_some())).await.unwrap();
+
+    let mut d = agents(None, active_rx, inbox, accepted, vec![mac_task, forward]);
+    d.cross_and_hold().await;
+    assert_eq!(d.accepted.load(Ordering::SeqCst), 1);
+
+    // Silence: suspect first (same connection, same path), dead at `dead_after`.
+    relay.set(false);
+    // Dead: the manager drops the link and has nothing to offer until it dials again.
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        wait_active.wait_for(|a| a.is_none()),
+    )
+    .await
+    .expect("the manager never declared the link dead")
+    .unwrap();
+    assert_eq!(
+        d.accepted.load(Ordering::SeqCst),
+        1,
+        "a suspect link is not a new path"
+    );
+    assert!(
+        d.running(),
+        "the session ended with the manager's dead link"
+    );
+
+    // The cable comes back: the manager dials again and the session moves to it.
+    relay.set(true);
+    within(async {
+        while d.accepted.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(d.running(), "the session ended before the redialled path");
+    assert_eq!(held(&d.injected.borrow()).len(), 2);
+
+    d.send(key(0x16, KeyState::Released));
+    d.send(button(KeyState::Released));
+    d.injected_until(|ev| held(ev).is_empty()).await;
+    let events = d.injected.borrow().clone();
+    assert_eq!(count(&events, key(0x16, KeyState::Released)), 1);
+    assert_eq!(count(&events, button(KeyState::Released)), 1);
+    let _ = d.stop_server.send(());
+    let _ = within(d.server).await;
+    drop(manager);
 }

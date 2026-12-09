@@ -96,9 +96,12 @@ pub struct SessionConfig {
     /// Silence from the other side that counts as a dropped link, on a single-path session
     /// (`run`); also how long opening a path may take.
     pub heartbeat_timeout: Duration,
-    /// A session that moves between paths (`run_paths`, T-366) survives this long without any
-    /// path, or this much silence (a frozen machine, a Wi-Fi spike): only past it does it end and
-    /// release what is held. The link manager keeps a dead link no longer than this either.
+    /// A session that moves between paths (`run_paths`, T-366) survives this long without
+    /// hearing the other side (no path, a frozen machine, a Wi-Fi spike): only past it does it
+    /// end and release what is held. Derived from the link manager's
+    /// ([`HealthConfig::session_grace`](tandem_link::manager::HealthConfig::session_grace)):
+    /// longer than its `dead_after` plus a redial, so the session never expires just as the
+    /// manager hands it the redialled path.
     pub dead_after: Duration,
     /// How long the mouse has to be still to send the absolute position.
     pub resync_idle: Duration,
@@ -115,7 +118,7 @@ impl Default for SessionConfig {
         Self {
             heartbeat_interval: Duration::from_secs(1),
             heartbeat_timeout: Duration::from_secs(3),
-            dead_after: Duration::from_secs(10),
+            dead_after: tandem_link::manager::HealthConfig::default().session_grace(),
             resync_idle: Duration::from_millis(50),
             resync_every: 16,
             latency_every: Duration::from_secs(5),

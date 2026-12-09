@@ -720,4 +720,60 @@ mod tests {
         assert_eq!(c.on_message(enter(0, 3500.0)), Ok(vec![]));
         assert!(!c.is_active());
     }
+
+    /// Review of #238: a Restart of the same session (a gap the client cannot fill) releases
+    /// what it held once; the server still believes the key and the button are down, and their
+    /// later releases inject nothing, so both sides end with nothing pressed.
+    #[test]
+    fn after_a_restart_the_servers_late_releases_inject_nothing() {
+        let mut c = client();
+        c.on_message(attach(9, 0, 0, 0)).unwrap();
+        c.on_message(enter(0, 3500.0)).unwrap();
+        c.on_message(key(0x04, KeyState::Pressed)).unwrap();
+        let button = |state| StreamMsg::Button {
+            button: Button::Left,
+            state,
+            seq: 0,
+            pos: Point::new(3500.0, 100.0),
+            t_us: 0,
+        };
+        c.on_message(button(KeyState::Pressed)).unwrap();
+        // The server already forgot what the client never confirmed: a gap.
+        c.new_path();
+        let out = c
+            .on_message(StreamMsg::Attach(Attach {
+                session: 9,
+                epoch: 1,
+                first: 10,
+                next: 12,
+                remote: Some(crate::session::msg::RemoteState {
+                    seq: 0,
+                    pos: Point::new(3500.0, 100.0),
+                    modifiers: Modifiers::EMPTY,
+                }),
+            }))
+            .unwrap();
+        let released = |e: &InputEvent| {
+            matches!(
+                e,
+                InputEvent::Key {
+                    state: KeyState::Released,
+                    ..
+                } | InputEvent::Button {
+                    state: KeyState::Released,
+                    ..
+                }
+            )
+        };
+        assert_eq!(out.iter().filter(|e| released(e)).count(), 2, "{out:?}");
+        assert!(c.pressed().is_empty());
+        // The replay is skipped; then the server's releases of what it still holds.
+        for _ in 10..12 {
+            assert_eq!(c.on_message(key(0x07, KeyState::Pressed)), Ok(vec![]));
+        }
+        assert_eq!(c.on_message(key(0x04, KeyState::Released)), Ok(vec![]));
+        assert_eq!(c.on_message(button(KeyState::Released)), Ok(vec![]));
+        assert!(c.pressed().is_empty());
+        assert!(c.is_active());
+    }
 }
