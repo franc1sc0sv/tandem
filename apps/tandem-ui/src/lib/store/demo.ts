@@ -35,6 +35,7 @@ import { reducedMotion } from "../motion";
 import { DEMO_LOOP_MS, demoPath, sampleAt, sceneOf } from "../desk";
 import type { UpdateView } from "../updates";
 import { EMPTY_NETWORK, INPUT_TARGET_MS } from "./types";
+import { ALONE } from "../connection";
 import type {
   ActResult,
   Capability,
@@ -735,6 +736,11 @@ export function demoDesk(o: DemoOptions): DeskView {
     locked: false,
     trouble: o.trouble,
     troubleText: TROUBLE_TEXT[o.trouble](peerSpec.name),
+    connection: o.unpaired
+      ? ALONE
+      : linkUp
+        ? { kind: "connected", link: "usb4", text: "USB4" }
+        : { kind: "disconnected", link: null, text: TROUBLE_TEXT[o.trouble](peerSpec.name) },
     here: o.here,
     machines: { a: mk("a", sa, sb.name), b: mk("b", sb, sa.name) },
     link: linkUp ? (o.unpaired ? UNPAIRED_LINK : o.tray ? TRAY_LINK : PAIRED_LINK) : NO_LINK,

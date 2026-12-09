@@ -97,7 +97,8 @@ export function stateCards(d: DeskView, ctx: StateContext = { gallery: false, fa
   const alone = d.pair.peer.kind === "unpaired";
   const peerOff = !alone && d.machines[peerId]?.power === "off";
   // No cable: over Wi-Fi or, worse, with no link at all (with the other machine off it is the card above).
-  const noCable = !alone && !peerOff && d.link.kind !== "usb4" && d.link.kind !== "ethernet";
+  // A drop still being retried is not a card: it reads "Reconnecting…" quietly on the link (T-371).
+  const noCable = !alone && !peerOff && d.connection.kind !== "reconnecting" && d.link.kind !== "usb4" && d.link.kind !== "ethernet";
   // The card data comes from the desk; without it (gallery) the generic is named.
   const tunnel = d.tunnels.find((t) => t.state !== "closed") ?? d.tunnels[0];
   const job = tunnel ? `«${tunnel.title}»` : "The job";

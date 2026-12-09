@@ -228,7 +228,15 @@ export interface Caps {
 export type Link = "usb4" | "ethernet" | "wifi";
 
 /** The other agent: without a peer, this machine works alone. `link` is `null` if it is not seen. */
-export type PeerView = { kind: "unpaired" } | { kind: "paired"; name: string; link: Link | null };
+/** The link status the agent works out for the UI (T-371): a blip never reads as disconnected. */
+export type ConnectionJson =
+  | { kind: "connected"; link: Link }
+  | { kind: "degraded"; link: Link; why: "wifi_only" | "unstable" }
+  | { kind: "reconnecting" }
+  | { kind: "disconnected"; why: "no_path" | "peer_off"; secs: number | null; reason: string | null };
+
+/** `link` is raw (it blinks on every blip); `connection` is what to show (absent from older agents and the demo). */
+export type PeerView = { kind: "unpaired" } | { kind: "paired"; name: string; link: Link | null; connection?: ConnectionJson };
 
 /** How pairing is going (DESIGN §9): `code` is the 6 digits, with leading zeros. */
 export type PairingView =

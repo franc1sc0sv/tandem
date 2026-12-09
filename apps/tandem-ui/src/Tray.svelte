@@ -52,7 +52,8 @@
     const [x, y] = a && b ? shortLabels(a, b) : [name(from), name(to)];
     return `${x} → ${y}`;
   };
-  const link = $derived(desk.link.kind ? `${LINK_NAME[desk.link.kind]}${desk.link.ms !== null ? ` · ${desk.link.ms} ms` : ""}` : "no link");
+  // The same status as the window (T-371): a drop under way is "reconnecting…", never "no link".
+  const link = $derived(desk.link.kind ? `${LINK_NAME[desk.link.kind]}${desk.link.ms !== null ? ` · ${desk.link.ms} ms` : ""}` : desk.connection.kind === "reconnecting" ? "reconnecting…" : "no link");
   const hot = $derived(machines.find((m) => (m.resources?.gpu?.percent ?? 0) >= 85));
   const AMBER = "#d9a75a";
   /** Trouble state (`V3-States`) in one line: the tray mockup only draws the VRAM notice. */

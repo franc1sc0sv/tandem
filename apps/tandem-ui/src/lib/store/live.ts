@@ -20,6 +20,7 @@ import type { ActResult, Capability, CursorEvent, DeskChange, DeskView, FilesVie
 import { addTransfer, liveChunk, newMemory, outputChunk, processRow, tunnelsFromWire, type LiveOutputWire, type Memory, type ProjectWire } from "../tunnels";
 import type { UpdateView } from "../updates";
 import { EMPTY_NETWORK } from "./types";
+import { AGENT_RECONNECTING, ALONE, LOCAL_HOLD_MS, AGENT_LOST_MS, connectionUi, localPhase } from "../connection";
 
 /** The live resources of each side, built from the agent's samples. */
 export type LiveByMachine = Partial<Record<Machine, LiveView | null>>;
@@ -41,6 +42,7 @@ export const EMPTY_DESK: DeskView = {
   deskName: DEFAULT_DESK_NAME,
   trouble: "none",
   troubleText: "",
+  connection: ALONE,
   here: "a",
   machines: { a: null, b: null },
   link: { kind: null, gbps: null, ms: null, inputP99: null },
@@ -160,7 +162,8 @@ export function deskFromSnapshot(raw: Snapshot, live: LiveByMachine = {}, networ
   const peer = other(here);
   const machines = { a: machineView("a", here, snap.caps, snap, live.a ?? null), b: machineView("b", here, snap.caps, snap, live.b ?? null) };
   const peerName = machineName(peer, snap.caps, snap.desk);
-  const linked = snap.peer.kind === "paired" && snap.peer.link !== null;
+  // What the window says of the link is the agent's smoothed status, never the raw link (T-371).
+  const connection = connectionUi(snap.peer, peerName);
   let trouble: DeskView["trouble"] = "none";
   let troubleText = "";
   if (snap.input.missing.length > 0) {
@@ -169,9 +172,9 @@ export function deskFromSnapshot(raw: Snapshot, live: LiveByMachine = {}, networ
   } else if (snap.peer.kind === "paired" && !snap.state.on[peer]) {
     trouble = "peer-off";
     troubleText = `${peerName} is off`;
-  } else if (snap.peer.kind === "paired" && !linked) {
+  } else if (snap.peer.kind === "paired" && connection.kind === "disconnected") {
     trouble = "link-down";
-    troubleText = `No link with ${peerName}`;
+    troubleText = connection.text;
   }
   const monitors = monitorsUi(snap.monitors);
   // Shortcuts are written according to this machine's system, not the browser's.
@@ -189,9 +192,10 @@ export function deskFromSnapshot(raw: Snapshot, live: LiveByMachine = {}, networ
     locked: snap.input.locked === true,
     trouble,
     troubleText,
+    connection,
     here,
     machines,
-    link: linkOf(snap.peer.kind === "paired" && snap.peer.link ? LINK_KIND[snap.peer.link] : null, network),
+    link: linkOf(connection.link ? LINK_KIND[connection.link] : null, network),
     network,
     tunnels,
     pair: { peer: snap.peer, pairing: snap.pairing },
@@ -307,14 +311,45 @@ export class LiveSource implements Source {
 
   async start(onDesk: (d: DeskView) => void, onChange?: (c: DeskChange) => void, onTransfer?: (t: TransferView) => void): Promise<void> {
     // An error reading a snapshot does not hang the window: it is shown as "no agent" with the reason.
+    // The local channel with tandemd (T-371): when it drops, the last scene stays as is for
+    // `LOCAL_HOLD_MS`, then says "reconnecting to the agent" until `AGENT_LOST_MS`; only then "no agent".
+    let lostAt: number | null = null;
+    let shown: DeskView | null = null;
+    let recheck: ReturnType<typeof setTimeout> | null = null;
+    const held = (s: Snapshot): boolean => {
+      if (s.kind !== "unavailable" || shown === null) return false;
+      const now = Date.now();
+      lostAt ??= now;
+      const phase = localPhase(lostAt, now, true);
+      if (phase === "lost") return false;
+      if (phase === "reconnecting") onDesk({ ...shown, connection: AGENT_RECONNECTING });
+      if (recheck !== null) clearTimeout(recheck);
+      const at = lostAt + (phase === "held" ? LOCAL_HOLD_MS : AGENT_LOST_MS);
+      recheck = setTimeout(() => {
+        recheck = null;
+        if (this.last.kind !== "connected" || lostAt === null) return;
+        push(s);
+      }, Math.max(0, at - now));
+      return true;
+    };
     const push = (s: Snapshot) => {
       try {
+        if (held(s)) return;
         const d = deskFromSnapshot(s, this.live, s.kind === "connected" ? this.network : EMPTY_NETWORK, s.kind === "connected" ? this.tunnels : []);
         this.last = s;
         onDesk(d);
-        if (s.kind === "connected") askTunnels();
+        if (s.kind === "connected") {
+          lostAt = null;
+          shown = d;
+          if (recheck !== null) clearTimeout(recheck);
+          recheck = null;
+          askTunnels();
+        } else {
+          shown = null;
+        }
       } catch (e) {
         this.last = { kind: "connecting" };
+        shown = null;
         onDesk(deskFromError(e));
       }
     };
@@ -322,7 +357,7 @@ export class LiveSource implements Source {
     // or reloads later requests them once (T-154). Any other response is ignored.
     const retunnel = () => {
       this.tunnels = tunnelsFromWire(this.groups, Date.now(), this.memory);
-      if (this.last.kind === "connected") push(this.last);
+      if (this.last.kind === "connected" && lostAt === null) push(this.last);
     };
     const askTunnels = () => {
       if (this.askedTunnels || typeof this.bridge.act !== "function") return;
@@ -351,14 +386,14 @@ export class LiveSource implements Source {
     void Promise.resolve(
       this.bridge.onResources?.((machine: Machine, r: ResourceSample) => {
         this.live = { ...this.live, [machine]: nextLive(this.live[machine] ?? null, r) };
-        if (this.last.kind === "connected") push(this.last);
+        if (this.last.kind === "connected" && lostAt === null) push(this.last);
       }),
     ).catch(() => {});
     // The same with the network: each state is painted with the latest snapshot.
     void Promise.resolve(
       this.bridge.onNetwork?.((w) => {
         this.network = networkFromWire(w, Date.now());
-        if (this.last.kind === "connected") push(this.last);
+        if (this.last.kind === "connected" && lostAt === null) push(this.last);
       }),
     ).catch(() => {});
     // The tunnels arrive on connect and on each change, without asking for them; the progress of the copies
@@ -377,6 +412,13 @@ export class LiveSource implements Source {
       }),
     ).catch(() => {});
     this.bindNotices().catch(() => {});
+    // Back from sleep or from the background the window asks again instead of trusting what it drew.
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState !== "visible") return;
+        Promise.resolve(this.bridge.snapshot()).then(push, () => {});
+      });
+    }
     push(await this.bridge.snapshot());
   }
 
