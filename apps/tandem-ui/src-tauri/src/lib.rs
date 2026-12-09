@@ -8,6 +8,7 @@
 //! - [`setup`]: the first launch on macOS (permissions guide).
 //! - [`update`]: updating both machines (versions, plan and "Update automatically").
 //! - [`single_instance`]: one UI per user; a second launch shows the first one's window.
+//! - [`wake`]: notices the machine waking up, to refresh the session (T-371).
 //! - `app` (feature `app`): the Tauri app and its commands.
 
 pub mod admin_service;
@@ -21,6 +22,7 @@ pub mod status;
 pub mod tray;
 pub mod tunnels;
 pub mod update;
+pub mod wake;
 
 #[cfg(feature = "app")]
 pub mod app;
