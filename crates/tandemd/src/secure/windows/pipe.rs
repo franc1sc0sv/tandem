@@ -134,9 +134,9 @@ pub fn run_helper() -> io::Result<()> {
             err.flush()
         }),
     );
-    // The windows of elevated processes, for the agent's rescue (T-370); after the sink, which
-    // makes the process Per-Monitor-V2 like the agent, so both see the same coordinates.
-    super::placement::spawn_placement(session);
+    // The rescue of the windows the agent cannot move (T-370); after the sink, which makes the
+    // process Per-Monitor-V2 like the agent, so both see the same coordinates.
+    super::rescue::spawn_rescue(session);
     loop {
         if let Err(e) = wait_client(&pipe) {
             tracing::warn!(error = %e, "waiting for the agent failed");

@@ -88,42 +88,6 @@ pub trait WindowMover: Send + Sync + std::fmt::Debug {
     }
 }
 
-/// The normal mover first and, for the windows it may not touch (an elevated process, UIPI),
-/// one with more rights (T-370): on Windows, the input helper that runs as SYSTEM in the
-/// user's session. Listing and screens always come from the normal one.
-#[derive(Debug)]
-pub struct EscalatingMover {
-    normal: Arc<dyn WindowMover>,
-    elevated: Arc<dyn WindowMover>,
-}
-
-impl EscalatingMover {
-    pub fn new(normal: Arc<dyn WindowMover>, elevated: Arc<dyn WindowMover>) -> Self {
-        EscalatingMover { normal, elevated }
-    }
-}
-
-impl WindowMover for EscalatingMover {
-    fn screens(&self) -> Result<Vec<RescueScreen>, String> {
-        self.normal.screens()
-    }
-
-    fn windows(&self) -> Result<Vec<WindowInfo>, String> {
-        self.normal.windows()
-    }
-
-    fn place(&self, id: WindowId, to: Placement) -> Result<WindowInfo, MoveError> {
-        match self.normal.place(id, to) {
-            Err(MoveError::Denied) => self.elevated.place(id, to),
-            r => r,
-        }
-    }
-
-    fn epoch(&self) -> u64 {
-        self.normal.epoch().wrapping_add(self.elevated.epoch())
-    }
-}
-
 /// The real mover of this system: Win32 on Windows, none elsewhere (macOS moves its windows).
 pub fn system_window_mover() -> Option<Arc<dyn WindowMover>> {
     #[cfg(windows)]
@@ -265,6 +229,13 @@ impl WindowRescue {
 
     /// [`Self::reconcile`] at `now`.
     pub fn reconcile_at(&self, hidden: &BTreeSet<DisplayKey>, now: Instant) {
+        self.reconcile_with(hidden, now, true);
+    }
+
+    /// One turn at `now`. Without `sweep` only the windows this rescue already moved are looked
+    /// after (they go back when their screen is seen): someone else (the helper, T-370) rescues
+    /// the new ones, and each window stays with whoever moved it.
+    pub fn reconcile_with(&self, hidden: &BTreeSet<DisplayKey>, now: Instant, sweep: bool) {
         // Before the lock: the elevated mover may try its pipe here.
         let epoch = self.mover.epoch();
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -326,6 +297,9 @@ impl WindowRescue {
             }
         }
 
+        if !sweep {
+            return;
+        }
         let visible: Vec<&RescueScreen> = screens.iter().filter(|s| !is_hidden(s)).collect();
         let Some(target) = visible
             .iter()
@@ -757,37 +731,53 @@ mod tests {
         assert_eq!(fake.window(1).unwrap().rect.x, -2000);
     }
 
-    fn escalating(
+    /// The helper's rescue (T-370): over the same desktop, with rights over every window.
+    fn elevated(
         windows: Vec<WindowInfo>,
         up: bool,
     ) -> (Arc<FakeWindowMover>, Arc<FakeElevatedMover>, WindowRescue) {
         let fake = Arc::new(FakeWindowMover::new(screens(), windows));
         let elevated = Arc::new(FakeElevatedMover::new(fake.clone(), up));
-        let mover = Arc::new(EscalatingMover::new(fake.clone(), elevated.clone()));
-        (fake, elevated, WindowRescue::new(mover))
+        (fake, elevated.clone(), WindowRescue::new(elevated))
     }
 
     #[test]
-    fn an_elevated_window_is_rescued_through_the_elevated_path() {
+    fn an_elevated_window_is_rescued_by_the_helpers_rescue() {
         // Task Manager: the agent's own `SetWindowPlacement` is refused (UIPI).
-        let (fake, _, r) = escalating(vec![win(1, Rect::new(-2000, 100, 800, 600))], true);
+        let (fake, elevated, _) = elevated(vec![win(1, Rect::new(-2000, 100, 800, 600))], true);
         fake.deny(1);
-        r.reconcile(&hide());
+        let agent = WindowRescue::new(fake.clone());
+        agent.reconcile(&hide());
+        assert_eq!(fake.window(1).unwrap().rect.x, -2000);
+        let helper = WindowRescue::new(elevated);
+        helper.reconcile(&hide());
         assert_eq!(fake.window(1).unwrap().rect, Rect::new(560, 100, 800, 600));
-        // Tried by the agent, then by the helper.
-        assert_eq!(fake.calls().len(), 2);
         // And it goes back the same way.
-        r.reconcile(&BTreeSet::new());
+        helper.reconcile(&BTreeSet::new());
         assert_eq!(fake.window(1).unwrap().rect.x, -2000);
     }
 
     #[test]
+    fn without_sweep_only_the_windows_already_moved_are_looked_after() {
+        let (fake, r) = setup(vec![win(1, Rect::new(-2000, 100, 800, 600))]);
+        let t = Instant::now();
+        r.reconcile_at(&hide(), t);
+        fake.add(win(2, Rect::new(-1500, 100, 800, 600)));
+        // The helper took over the sweep: window 2 is its, window 1 is still this one's.
+        r.reconcile_with(&hide(), t, false);
+        assert_eq!(fake.window(2).unwrap().rect.x, -1500);
+        r.reconcile_with(&BTreeSet::new(), t, false);
+        assert_eq!(fake.window(1).unwrap().rect.x, -2000, "back home");
+        assert_eq!(fake.calls().len(), 2);
+    }
+
+    #[test]
     fn a_window_that_failed_is_tried_again_when_the_elevated_path_comes_up() {
-        let (fake, elevated, r) = escalating(vec![win(1, Rect::new(-2000, 100, 800, 600))], false);
+        let (fake, elevated, r) = elevated(vec![win(1, Rect::new(-2000, 100, 800, 600))], false);
         fake.deny(1);
         r.reconcile(&hide());
         r.reconcile(&hide());
-        assert_eq!(fake.calls().len(), 1, "a failure is not retried every turn");
+        assert_eq!(fake.window(1).unwrap().rect.x, -2000);
         elevated.set_up(true);
         r.reconcile(&hide());
         assert_eq!(fake.window(1).unwrap().rect.x, 560);
@@ -926,6 +916,41 @@ mod tests {
             prop_assert!(got.rect.x >= visible.x && got.rect.right() <= visible.right());
         }
 
+        /// Whatever the sequence of hidden screens, nothing is ever placed on a screen that is
+        /// hidden at that moment: neither a rescue nor a window going back (T-370).
+        #[test]
+        fn nothing_is_ever_placed_on_a_hidden_screen(
+            wins in proptest::collection::vec((-2560i32..3000, 0i32..1300, 100u32..2000, 100u32..1200), 1..6),
+            turns in proptest::collection::vec(0u8..4, 1..12),
+        ) {
+            let list: Vec<WindowInfo> = wins
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, y, w, h))| win(i as u64 + 1, Rect::new(x, y, w, h)))
+                .collect();
+            let (fake, r) = setup(list);
+            let t = Instant::now();
+            let mut seen = 0;
+            for (n, which) in turns.into_iter().enumerate() {
+                let hidden: BTreeSet<DisplayKey> = match which {
+                    0 => BTreeSet::new(),
+                    1 => BTreeSet::from([KEY_ODYSSEY]),
+                    2 => BTreeSet::from([KEY_PC]),
+                    _ => BTreeSet::from([KEY_ODYSSEY, KEY_PC]),
+                };
+                r.reconcile_at(&hidden, t + std::time::Duration::from_secs(20 * n as u64));
+                let calls = fake.calls();
+                for (_, to) in &calls[seen..] {
+                    let home = home_of(&to.normal, &screens()).unwrap();
+                    let key = screens()[home].key.unwrap();
+                    prop_assert!(!hidden.contains(&key), "{to:?} placed on a hidden screen");
+                }
+                seen = calls.len();
+                // The user drags something around between turns.
+                if n % 3 == 2 { fake.user_move(1, Rect::new(-2400, 50, 600, 400)); }
+            }
+        }
+
         /// After one turn, no window is left with its center on the hidden screen, elevated
         /// ones included (T-370).
         #[test]
@@ -951,7 +976,7 @@ mod tests {
                     win
                 })
                 .collect();
-            let (fake, _, r) = escalating(list.clone(), true);
+            let (fake, _, r) = elevated(list.clone(), true);
             for (i, &(.., denied)) in wins.iter().enumerate() {
                 if denied { fake.deny(i as u64 + 1); }
             }

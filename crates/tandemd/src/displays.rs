@@ -22,6 +22,8 @@ use tandem_input::displays::{BuiltinState, DisplayControl, DisplayPower, SystemD
 use tandem_input::rescue::cursor::CursorMover;
 use tandem_input::rescue::{WindowMover, WindowRescue};
 
+use crate::secure::rescue::HiddenSink;
+
 /// How long a monitor's input can be unknown (the other agent left, the owner changes) before its
 /// display is turned back on: shorter would turn it on and off during a normal owner handover.
 pub const UNKNOWN_GRACE: Duration = Duration::from_secs(15);
@@ -130,25 +132,22 @@ pub struct DisplayGuard {
     rescue: Option<WindowRescue>,
     /// Takes the local cursor off a screen nobody sees (T-370).
     cursor: Option<Arc<dyn CursorMover>>,
+    /// The helper that rescues the windows this agent may not move (T-370).
+    helper: Option<Arc<dyn HiddenSink>>,
 }
 
-/// The window rescue of this system (T-360, T-370): on Windows the agent's own mover and, for
-/// the windows of elevated processes, the input helper's placement pipe.
-pub fn system_rescue_mover() -> Option<Arc<dyn WindowMover>> {
-    let normal = tandem_input::rescue::system_window_mover()?;
+/// The helper's rescue of this system (T-370): on Windows, the input helper's hidden-screens
+/// pipe; none elsewhere.
+pub fn system_hidden_sink() -> Option<Arc<dyn HiddenSink>> {
     #[cfg(windows)]
     {
-        let helper = crate::secure::placement::HelperWindowMover::new(Box::new(
-            crate::secure::windows::PlacementPipe::new(),
-        ));
-        Some(Arc::new(tandem_input::rescue::EscalatingMover::new(
-            normal,
-            Arc::new(helper),
+        Some(Arc::new(crate::secure::rescue::HelperHidden::new(
+            Box::new(crate::secure::windows::HiddenPipe::new()),
         )))
     }
     #[cfg(not(windows))]
     {
-        Some(normal)
+        None
     }
 }
 
@@ -164,6 +163,7 @@ impl DisplayGuard {
             inner: Mutex::new(Inner::default()),
             rescue: None,
             cursor: None,
+            helper: None,
         }
     }
 
@@ -178,6 +178,14 @@ impl DisplayGuard {
     #[must_use]
     pub fn with_cursor(mut self, cursor: Option<Arc<dyn CursorMover>>) -> Self {
         self.cursor = cursor;
+        self
+    }
+
+    /// With the helper's rescue, if this system has one (T-370): while it takes the hidden
+    /// screens, it rescues the new windows and this agent only takes back the ones it moved.
+    #[must_use]
+    pub fn with_helper(mut self, helper: Option<Arc<dyn HiddenSink>>) -> Self {
+        self.helper = helper;
         self
     }
 
@@ -224,7 +232,11 @@ impl DisplayGuard {
             });
             inner.hidden_at.keys().copied().collect::<BTreeSet<_>>()
         };
-        r.reconcile(&effective);
+        let delegated = self
+            .helper
+            .as_ref()
+            .is_some_and(|h| h.set_hidden(&effective, now));
+        r.reconcile_with(&effective, now, !delegated);
     }
 
     pub fn control(&self) -> DisplayControl {

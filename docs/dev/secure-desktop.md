@@ -67,22 +67,27 @@ windows. Tandem solves it with a small SYSTEM service. Code: `crates/tandemd/src
 - The first request on the pipe must be a hello with the protocol version; the helper injects
   nothing for a client that does not send it.
 
-### Window placement (T-370)
+### Window rescue (T-370)
 
-The window rescue of T-360 cannot move the windows of elevated processes (Task Manager:
-UIPI). The helper serves a second pipe, `\\.\pipe\tandem-secure-windows-<session>`, with
-the same DACL, high-integrity label, first-instance flag and LocalSystem check on the agent's
-side, and its own hello (`secure::placement`). A thread of the helper attached for good to
-the `Default` desktop (never the input desktop it follows for injection) answers `Place`
-requests with `SetWindowPlacement`, and only for a window its own listing of that desktop has,
-so a UAC prompt or the lock screen is never touched. A request carries only the window and a
-rectangle that names the target screen; the helper computes the rectangle itself (the window's
-restore rectangle fitted into that screen's work area) and keeps the window's state, so a
-client can only move a window between screens. It serves only `tandemd.exe` of its own session
-(`GetNamedPipeClientProcessId`), for at most 3 s per connection (a watchdog cancels a client
-that stays connected); the agent connects for each placement and waits at most 2 s for the
-helper. The agent uses it only when its own call
-is denied; an older service without the pipe just leaves those windows where they are.
+The window rescue of T-360 runs in the session agent, which on a per-user install is not
+elevated: UIPI keeps it away from the windows of elevated processes (Task Manager). The helper
+runs a rescue of its own (`secure::rescue`, `secure::windows::rescue`): the portable
+`WindowRescue` with the Win32 mover, on a thread attached for good to the `Default` desktop
+(never the input desktop it follows for injection, so a UAC prompt or the lock screen is never
+touched), on each hidden set, each window event (`SetWinEventHook`) and every second.
+
+The agent tells it only which monitors show the other machine, as EDID identities, over a
+second pipe, `\\.\pipe\tandem-secure-hidden-<session>`: DACL for SYSTEM and the session's user
+(from `WTSQueryUserToken`), medium integrity label (low-integrity processes cannot write),
+first-instance flag, and the agent checks the server is LocalSystem. Its only request besides
+the hello is `SetHidden(keys)` (at most 32), which moves nothing by itself: the helper decides
+from its own screens and windows and never places a window on a hidden screen. A set not
+refreshed for 5 s expires, so the windows come back if the agent dies. The helper serves a
+client only from its own session and for at most 3 s per connection (the agent connects for
+each set): a watchdog cancels the blocking read of a client that stays, and only of the client
+it saw overdue (a generation counter); a late cancel that hits the wait for the next client is
+retried at once. The watchdog does not cover a thread stuck outside synchronous I/O; the pipe
+thread only reads, writes and stores the set. The agent waits at most 2 s for the helper.
 
 ## Limits
 
