@@ -217,7 +217,8 @@
             <span class="li"><span class="sw" style="border-color:{m.color}"></span>{m.name}</span>
           {/each}
           {#if drawing.edge}<span class="li"><span class="ln"></span>{drawing.edges.length > 1 ? "Crossing edges" : "Crossing edge"}</span>{/if}
-          <span class="li hint">{custom ? "Custom order · drag a screen to move it" : "Drag a screen to set your own order"}</span>
+          <!-- Only with a custom order: the preset view stays the mockup's (V3-Arrangement). -->
+          {#if custom}<span class="li hint">Custom order · drag a screen to move it</span>{/if}
         </div>
       </div>
     </Card>
