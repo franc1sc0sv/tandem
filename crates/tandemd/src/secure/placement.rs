@@ -5,32 +5,58 @@
 //!
 //! It is its own pipe (`\\.\pipe\tandem-secure-windows-<session>`, the same DACL and checks as
 //! the input pipe), with its own hello: an agent newer than the installed service simply does
-//! not find it and keeps rescuing what it can by itself. The helper only places a window that
-//! its own listing of the `Default` desktop has (a user's top-level window): the windows of the
-//! secure desktop (UAC, lock screen) are never on it, and neither is anything that is not a
-//! normal application window.
+//! not find it and keeps rescuing what it can by itself.
+//!
+//! What a client may ask is deliberately small, because the helper acts with SYSTEM's rights:
+//! "take this window to the screen this point area is on". The helper itself decides the
+//! rectangle (the window's own restore rectangle taken to that screen's work area with
+//! [`fit`], as the rescue does) and keeps the window's state; it never resizes a window beyond
+//! its own size, never minimizes or maximizes it, and only touches a window that its own
+//! listing of the `Default` desktop has (a user's top-level window): the windows of the secure
+//! desktop (UAC, lock screen) are never on it. A client is served for at most
+//! [`CLIENT_LIMIT`] and only if it is `tandemd.exe` in the same session.
 
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tandem_input::geometry::Rect;
 use tandem_input::rescue::{
-    MoveError, Placement, RescueScreen, ShowState, WindowId, WindowInfo, WindowMover,
+    MoveError, Placement, RescueScreen, ShowState, WindowId, WindowInfo, WindowMover, fit, home_of,
 };
 
 use super::protocol::{read_frame, write_frame};
 
-pub const PLACEMENT_PROTOCOL: u32 = 1;
+pub const PLACEMENT_PROTOCOL: u32 = 2;
 
 /// How long the agent waits before trying the pipe again when the helper is not there.
 pub const RETRY: Duration = Duration::from_secs(2);
+/// The longest the agent waits for the helper (connect, hello and one placement).
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(2);
+/// The longest the helper serves one client: the agent connects for each placement, so a
+/// client that stays longer is cut and cannot keep the pipe from the agent.
+pub const CLIENT_LIMIT: Duration = Duration::from_secs(3);
 
 /// The helper's placement pipe in session `session`.
 pub fn placement_pipe_name(session: u32) -> String {
     format!(r"\\.\pipe\tandem-secure-windows-{session}")
+}
+
+/// The pipe's client is Tandem's agent: its image is `tandemd.exe` (the DACL already limits it
+/// to elevated administrators; this keeps other admin tools from using the helper).
+pub fn client_is_agent(image: &str) -> bool {
+    image
+        .rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|exe| exe.eq_ignore_ascii_case("tandemd.exe"))
+}
+
+/// A client served since `since` is past its time at `now`.
+pub fn client_overdue(since: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(since) >= CLIENT_LIMIT
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,10 +91,11 @@ pub enum PlaceRequest {
     Hello {
         protocol: u32,
     },
+    /// Take window `id` to the screen `toward` is on (its center, else most of it). Only the
+    /// screen counts: the helper computes the rectangle.
     Place {
         id: WindowId,
-        normal: Rect,
-        state: WireState,
+        toward: Rect,
     },
 }
 
@@ -146,21 +173,39 @@ impl<M: WindowMover> PlacementServer<M> {
             PlaceRequest::Hello { .. } => PlaceReply::Version {
                 protocol: PLACEMENT_PROTOCOL,
             },
-            PlaceRequest::Place { id, normal, state } => {
-                // Only a user window of this desktop: never one of the secure desktop, the
-                // shell or a tool window, whatever id the agent sends.
-                match self.mover.windows() {
-                    Ok(list) if list.iter().any(|w| w.id == id) => {}
-                    Ok(_) => return PlaceReply::Denied,
-                    Err(e) => return PlaceReply::Failed(e),
-                }
-                let to = Placement {
-                    normal,
-                    state: state.into(),
-                };
-                PlaceReply::from_result(self.mover.place(id, to))
-            }
+            PlaceRequest::Place { id, toward } => match self.placement(id, toward) {
+                Ok(to) => PlaceReply::from_result(self.mover.place(id, to)),
+                Err(reply) => reply,
+            },
         }
+    }
+
+    /// Where window `id` goes, decided here from the helper's own listing and screens.
+    fn placement(&self, id: WindowId, toward: Rect) -> Result<Placement, PlaceReply> {
+        if toward.width == 0 || toward.height == 0 {
+            return Err(PlaceReply::Denied);
+        }
+        // Only a user window of this desktop: never one of the secure desktop, the shell or a
+        // tool window, whatever id the agent sends.
+        let w = match self.mover.windows() {
+            Ok(list) => list
+                .into_iter()
+                .find(|w| w.id == id)
+                .ok_or(PlaceReply::Denied)?,
+            Err(e) => return Err(PlaceReply::Failed(e)),
+        };
+        let screens: Vec<RescueScreen> = self.mover.screens().map_err(PlaceReply::Failed)?;
+        let to = home_of(&toward, &screens).ok_or(PlaceReply::Denied)?;
+        let basis = if w.state == ShowState::Minimized {
+            w.normal
+        } else {
+            w.rect
+        };
+        let from = home_of(&basis, &screens).map_or(screens[to].rect, |i| screens[i].rect);
+        Ok(Placement {
+            normal: fit(w.normal, from, screens[to].work),
+            state: w.state,
+        })
     }
 
     /// Serves one client until it closes; nothing is placed before the hello.
@@ -200,43 +245,87 @@ pub trait PlacementConnector: Send {
     fn connect(&mut self) -> Result<Box<dyn PlacementLink>, String>;
 }
 
+type SharedConnector = Arc<Mutex<Box<dyn PlacementConnector>>>;
+
+/// Connects, says hello and sends `requests`; their replies, in order.
+fn exchange(
+    connector: &SharedConnector,
+    requests: &[PlaceRequest],
+) -> Result<Vec<PlaceReply>, String> {
+    let mut link = connector
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .connect()?;
+    match link.call(&PlaceRequest::Hello {
+        protocol: PLACEMENT_PROTOCOL,
+    }) {
+        Ok(PlaceReply::Ok) => {}
+        Ok(PlaceReply::Version { protocol }) => {
+            return Err(format!("the helper speaks placement protocol {protocol}"));
+        }
+        Ok(other) => return Err(format!("unexpected hello reply: {other:?}")),
+        Err(e) => return Err(e.to_string()),
+    }
+    requests
+        .iter()
+        .map(|r| link.call(r).map_err(|e| e.to_string()))
+        .collect()
+}
+
 struct Client {
-    connector: Box<dyn PlacementConnector>,
-    link: Option<Box<dyn PlacementLink>>,
+    connector: SharedConnector,
+    /// A call is waiting for the helper: no second one piles up behind a hung helper.
+    in_flight: Arc<AtomicBool>,
+    timeout: Duration,
+    up: bool,
     next_try: Option<Instant>,
     epoch: u64,
 }
 
 impl Client {
+    /// [`exchange`] on its own thread: a helper that does not answer costs at most `timeout`.
+    fn call(&self, requests: Vec<PlaceRequest>) -> Result<Vec<PlaceReply>, String> {
+        if self.in_flight.swap(true, Ordering::SeqCst) {
+            return Err("a previous call to the helper is still waiting".into());
+        }
+        let (tx, rx) = mpsc::channel();
+        let connector = self.connector.clone();
+        let flight = self.in_flight.clone();
+        let spawned = std::thread::Builder::new()
+            .name("tandem-placement-call".into())
+            .spawn(move || {
+                let r = exchange(&connector, &requests);
+                flight.store(false, Ordering::SeqCst);
+                let _ = tx.send(r);
+            });
+        if let Err(e) = spawned {
+            self.in_flight.store(false, Ordering::SeqCst);
+            return Err(e.to_string());
+        }
+        rx.recv_timeout(self.timeout)
+            .map_err(|_| "the helper does not answer".to_owned())?
+    }
+
+    fn down(&mut self, now: Instant, why: &str) {
+        if self.up || self.next_try.is_none() {
+            tracing::info!("window rescue without the helper (elevated windows stay): {why}");
+        }
+        self.up = false;
+        self.next_try = Some(now + RETRY);
+    }
+
     fn ensure(&mut self, now: Instant) {
-        if self.link.is_some() || self.next_try.is_some_and(|t| now < t) {
+        if self.up || self.next_try.is_some_and(|t| now < t) {
             return;
         }
-        let greeted = self.connector.connect().and_then(|mut link| {
-            match link.call(&PlaceRequest::Hello {
-                protocol: PLACEMENT_PROTOCOL,
-            }) {
-                Ok(PlaceReply::Ok) => Ok(link),
-                Ok(PlaceReply::Version { protocol }) => {
-                    Err(format!("the helper speaks placement protocol {protocol}"))
-                }
-                Ok(other) => Err(format!("unexpected hello reply: {other:?}")),
-                Err(e) => Err(e.to_string()),
-            }
-        });
-        match greeted {
-            Ok(link) => {
+        match self.call(Vec::new()) {
+            Ok(_) => {
                 tracing::info!("window rescue: the helper places the elevated windows");
-                self.link = Some(link);
+                self.up = true;
                 self.next_try = None;
                 self.epoch = self.epoch.wrapping_add(1);
             }
-            Err(e) => {
-                if self.next_try.is_none() {
-                    tracing::info!("window rescue without the helper (elevated windows stay): {e}");
-                }
-                self.next_try = Some(now + RETRY);
-            }
+            Err(e) => self.down(now, &e),
         }
     }
 }
@@ -255,10 +344,16 @@ impl fmt::Debug for HelperWindowMover {
 
 impl HelperWindowMover {
     pub fn new(connector: Box<dyn PlacementConnector>) -> Self {
+        Self::with_timeout(connector, CALL_TIMEOUT)
+    }
+
+    pub fn with_timeout(connector: Box<dyn PlacementConnector>, timeout: Duration) -> Self {
         HelperWindowMover {
             client: Mutex::new(Client {
-                connector,
-                link: None,
+                connector: Arc::new(Mutex::new(connector)),
+                in_flight: Arc::new(AtomicBool::new(false)),
+                timeout,
+                up: false,
                 next_try: None,
                 epoch: 0,
             }),
@@ -284,20 +379,20 @@ impl HelperWindowMover {
     ) -> Result<WindowInfo, MoveError> {
         let mut c = self.lock();
         c.ensure(now);
-        let Some(link) = c.link.as_mut() else {
+        if !c.up {
             return Err(MoveError::Other("the helper is not reachable".into()));
-        };
-        let request = PlaceRequest::Place {
+        }
+        match c.call(vec![PlaceRequest::Place {
             id,
-            normal: to.normal,
-            state: to.state.into(),
-        };
-        match link.call(&request) {
-            Ok(reply) => reply.into_result(),
+            toward: to.normal,
+        }]) {
+            Ok(replies) => replies.into_iter().next().map_or(
+                Err(MoveError::Other("no reply".into())),
+                PlaceReply::into_result,
+            ),
             Err(e) => {
-                // A helper that went away: the next turn tries the pipe again.
-                c.link = None;
-                Err(MoveError::Other(format!("the helper's pipe broke: {e}")))
+                c.down(now, &e);
+                Err(MoveError::Other(format!("the helper: {e}")))
             }
         }
     }
@@ -324,8 +419,6 @@ impl WindowMover for HelperWindowMover {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     use tandem_core::DisplayKey;
     use tandem_input::rescue::{EscalatingMover, FakeElevatedMover, FakeWindowMover, WindowRescue};
@@ -373,19 +466,42 @@ mod tests {
         }
     }
 
+    /// A helper that never answers.
+    struct Hung(mpsc::Receiver<()>);
+
+    impl PlacementLink for Hung {
+        fn call(&mut self, _: &PlaceRequest) -> io::Result<PlaceReply> {
+            let _ = self.0.recv();
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Down,
+        Up,
+        Hung,
+    }
+
     struct Connector {
         server: Arc<PlacementServer<FakeElevatedMover>>,
-        up: Arc<AtomicBool>,
+        mode: Arc<Mutex<Mode>>,
         tries: Arc<Mutex<u32>>,
+        /// Keeps the hung links blocked until the test ends.
+        hold: Vec<mpsc::Sender<()>>,
     }
 
     impl PlacementConnector for Connector {
         fn connect(&mut self) -> Result<Box<dyn PlacementLink>, String> {
             *self.tries.lock().unwrap() += 1;
-            if self.up.load(Ordering::SeqCst) {
-                Ok(Box::new(Direct(self.server.clone())))
-            } else {
-                Err("the pipe does not exist".into())
+            match *self.mode.lock().unwrap() {
+                Mode::Up => Ok(Box::new(Direct(self.server.clone()))),
+                Mode::Down => Err("the pipe does not exist".into()),
+                Mode::Hung => {
+                    let (tx, rx) = mpsc::channel();
+                    self.hold.push(tx);
+                    Ok(Box::new(Hung(rx)))
+                }
             }
         }
     }
@@ -393,27 +509,33 @@ mod tests {
     struct Setup {
         /// What the agent's EnumWindows sees (the `Default` desktop).
         desk: Arc<FakeWindowMover>,
-        up: Arc<AtomicBool>,
+        server: Arc<PlacementServer<FakeElevatedMover>>,
+        mode: Arc<Mutex<Mode>>,
         tries: Arc<Mutex<u32>>,
         helper: Arc<HelperWindowMover>,
     }
 
-    fn setup(windows: Vec<WindowInfo>, up: bool) -> Setup {
+    fn setup(windows: Vec<WindowInfo>, mode: Mode) -> Setup {
         let desk = Arc::new(FakeWindowMover::new(screens(), windows));
         let server = Arc::new(PlacementServer::new(FakeElevatedMover::new(
             desk.clone(),
             true,
         )));
-        let up = Arc::new(AtomicBool::new(up));
+        let mode = Arc::new(Mutex::new(mode));
         let tries = Arc::new(Mutex::new(0));
-        let helper = Arc::new(HelperWindowMover::new(Box::new(Connector {
-            server,
-            up: up.clone(),
-            tries: tries.clone(),
-        })));
+        let helper = Arc::new(HelperWindowMover::with_timeout(
+            Box::new(Connector {
+                server: server.clone(),
+                mode: mode.clone(),
+                tries: tries.clone(),
+                hold: Vec::new(),
+            }),
+            Duration::from_millis(200),
+        ));
         Setup {
             desk,
-            up,
+            server,
+            mode,
             tries,
             helper,
         }
@@ -422,7 +544,7 @@ mod tests {
     #[test]
     fn an_elevated_window_is_rescued_through_the_helper() {
         // Task Manager on the 34" that shows the Mac: the agent's own call is refused.
-        let s = setup(vec![win(1, Rect::new(1000, 100, 800, 600))], true);
+        let s = setup(vec![win(1, Rect::new(1000, 100, 800, 600))], Mode::Up);
         s.desk.deny(1);
         let rescue = WindowRescue::new(Arc::new(EscalatingMover::new(
             s.desk.clone(),
@@ -442,7 +564,7 @@ mod tests {
     #[test]
     fn a_secure_desktop_window_is_never_touched() {
         // The UAC prompt (consent.exe on Winlogon) is not on the helper's `Default` listing.
-        let s = setup(vec![win(1, Rect::new(1000, 100, 800, 600))], true);
+        let s = setup(vec![win(1, Rect::new(1000, 100, 800, 600))], Mode::Up);
         let t = Instant::now();
         let to = Placement {
             normal: Rect::new(-2000, 0, 800, 600),
@@ -455,16 +577,75 @@ mod tests {
         assert_eq!(s.desk.calls().len(), 1);
     }
 
+    fn place(s: &Setup, toward: Rect) -> PlaceReply {
+        s.server.handle(PlaceRequest::Place { id: 1, toward })
+    }
+
+    #[test]
+    fn the_helper_decides_the_rectangle_and_keeps_the_state() {
+        let mut w = win(1, Rect::new(1000, 100, 800, 600));
+        w.state = ShowState::Maximized;
+        w.rect = Rect::new(0, 0, 3440, 1400);
+        let s = setup(vec![w], Mode::Up);
+        // A huge rectangle on the left screen: the window keeps its own size and state.
+        let PlaceReply::Placed { normal, state, .. } =
+            place(&s, Rect::new(-2560, -5000, 2560, 11_440))
+        else {
+            panic!("not placed");
+        };
+        assert_eq!((normal.width, normal.height), (800, 600));
+        assert!(normal.x >= -2560 && normal.right() <= 0.0);
+        assert_eq!(state, WireState::Maximized);
+    }
+
+    #[test]
+    fn a_rectangle_off_every_screen_or_empty_is_refused() {
+        let s = setup(vec![win(1, Rect::new(1000, 100, 800, 600))], Mode::Up);
+        for toward in [
+            Rect::new(-90_000, -90_000, 800, 600),
+            Rect::new(10_000, 0, 800, 600),
+            Rect::new(-1000, 100, 0, 600),
+            Rect::new(-1000, 100, 800, 0),
+        ] {
+            assert_eq!(place(&s, toward), PlaceReply::Denied, "{toward:?}");
+        }
+        assert!(s.desk.calls().is_empty());
+    }
+
     #[test]
     fn without_the_helper_it_retries_every_few_seconds_and_a_new_epoch_marks_it_up() {
-        let s = setup(vec![], false);
+        let s = setup(vec![], Mode::Down);
         let t = Instant::now();
         let e0 = s.helper.epoch_at(t);
         assert_eq!(s.helper.epoch_at(t + Duration::from_millis(500)), e0);
         assert_eq!(*s.tries.lock().unwrap(), 1, "not every turn");
-        s.up.store(true, Ordering::SeqCst);
+        *s.mode.lock().unwrap() = Mode::Up;
         assert_ne!(s.helper.epoch_at(t + RETRY), e0);
         assert_eq!(*s.tries.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_hung_helper_costs_a_timeout_and_never_piles_up_calls() {
+        let s = setup(vec![win(1, Rect::new(1000, 100, 800, 600))], Mode::Up);
+        let t = Instant::now();
+        assert_eq!(s.helper.epoch_at(t), 1);
+        *s.mode.lock().unwrap() = Mode::Hung;
+        let to = Placement {
+            normal: Rect::new(-2000, 0, 800, 600),
+            state: ShowState::Normal,
+        };
+        let started = Instant::now();
+        assert!(matches!(
+            s.helper.place_at(1, to, t),
+            Err(MoveError::Other(_))
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Down now: the next try waits for RETRY, and the hung call is not doubled.
+        let tries = *s.tries.lock().unwrap();
+        assert!(s.helper.place_at(1, to, t).is_err());
+        assert_eq!(*s.tries.lock().unwrap(), tries);
+        assert!(s.helper.place_at(1, to, t + RETRY).is_err());
+        assert_eq!(*s.tries.lock().unwrap(), tries, "the hung call still waits");
     }
 
     /// A byte stream: what the client wrote, read by the server, and its replies.
@@ -516,8 +697,7 @@ mod tests {
         ));
         let place = PlaceRequest::Place {
             id: 1,
-            normal: Rect::new(-2000, 100, 800, 600),
-            state: WireState::Normal,
+            toward: Rect::new(-2000, 100, 800, 600),
         };
         let got = replies(
             &[
@@ -557,6 +737,20 @@ mod tests {
             let back: PlaceReply = read_frame(&mut buf.as_slice()).unwrap().unwrap();
             assert_eq!(back.into_result(), r);
         }
+    }
+
+    #[test]
+    fn only_the_agent_is_served_and_only_for_a_while() {
+        assert!(client_is_agent(r"C:\Program Files\Tandem\tandemd.exe"));
+        assert!(client_is_agent(r"C:\Program Files\Tandem\TANDEMD.EXE"));
+        assert!(!client_is_agent(r"C:\Windows\System32\cmd.exe"));
+        assert!(!client_is_agent(r"C:\x\tandemd.exe.evil"));
+        let t = Instant::now();
+        assert!(!client_overdue(
+            t,
+            t + CLIENT_LIMIT - Duration::from_millis(1)
+        ));
+        assert!(client_overdue(t, t + CLIENT_LIMIT));
     }
 
     #[test]

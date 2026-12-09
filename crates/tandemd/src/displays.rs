@@ -186,8 +186,17 @@ impl DisplayGuard {
         self.rescue.is_some()
     }
 
+    /// The rescue has nothing hidden and nothing moved: a window event has nothing to do
+    /// (the 1 s turn notices a screen that becomes hidden).
+    pub fn rescue_idle(&self) -> bool {
+        self.rescue.as_ref().is_none_or(WindowRescue::idle)
+    }
+
     /// The cursor leaves a hidden screen of the last rescue turn, unless the input focus is on
     /// the other machine (`focus_here` false). Returns where it went.
+    ///
+    /// The screens are those of the last rescue turn: after a change of the screens they can be
+    /// up to one turn (1 s) old, which only delays the check.
     pub fn keep_cursor(&self, focus_here: bool) -> Option<(i32, i32)> {
         let (Some(r), Some(c)) = (&self.rescue, &self.cursor) else {
             return None;

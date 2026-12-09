@@ -75,7 +75,13 @@ the same DACL, high-integrity label, first-instance flag and LocalSystem check o
 side, and its own hello (`secure::placement`). A thread of the helper attached for good to
 the `Default` desktop (never the input desktop it follows for injection) answers `Place`
 requests with `SetWindowPlacement`, and only for a window its own listing of that desktop has,
-so a UAC prompt or the lock screen is never touched. The agent uses it only when its own call
+so a UAC prompt or the lock screen is never touched. A request carries only the window and a
+rectangle that names the target screen; the helper computes the rectangle itself (the window's
+restore rectangle fitted into that screen's work area) and keeps the window's state, so a
+client can only move a window between screens. It serves only `tandemd.exe` of its own session
+(`GetNamedPipeClientProcessId`), for at most 3 s per connection (a watchdog cancels a client
+that stays connected); the agent connects for each placement and waits at most 2 s for the
+helper. The agent uses it only when its own call
 is denied; an older service without the pipe just leaves those windows where they are.
 
 ## Limits

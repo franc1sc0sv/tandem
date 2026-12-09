@@ -100,6 +100,9 @@ impl Agent {
 
     /// A window appeared, was restored or moved (T-370): only the rescue.
     fn rescue_turn(&self, guard: &DisplayGuard) {
+        if guard.rescue_idle() {
+            return;
+        }
         self.rescue_windows(guard, &self.shows_now(), Instant::now());
     }
 

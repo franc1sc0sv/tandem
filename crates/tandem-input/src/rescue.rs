@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use tandem_core::DisplayKey;
 
@@ -179,7 +180,7 @@ fn screen_of(r: &Rect, screens: &[RescueScreen]) -> Option<usize> {
 /// The screen a window belongs to: the one its center is on, else the one it is mostly on. The
 /// center decides first so that a window wider than its screen whose middle nobody sees is
 /// rescued too (T-370).
-fn home_of(r: &Rect, screens: &[RescueScreen]) -> Option<usize> {
+pub fn home_of(r: &Rect, screens: &[RescueScreen]) -> Option<usize> {
     let cx = f64::from(r.x) + f64::from(r.width) / 2.0;
     let cy = f64::from(r.y) + f64::from(r.height) / 2.0;
     screens
@@ -225,7 +226,17 @@ struct Inner {
     /// and logged once.
     failed: BTreeSet<WindowId>,
     epoch: u64,
+    /// When each window was rescued lately: one that keeps going back to the hidden screen by
+    /// itself (an app that restores its position) gives up after [`MAX_BOUNCES`] (T-370).
+    bounces: BTreeMap<WindowId, Vec<Instant>>,
+    /// The hidden screens of the last turn: a change gives every window another chance.
+    hidden: BTreeSet<DisplayKey>,
 }
+
+/// Rescues of one window within [`BOUNCE_WINDOW`] after which it is left alone until what is
+/// hidden or the mover's epoch changes: a window that moves itself back is not chased forever.
+pub const MAX_BOUNCES: usize = 3;
+pub const BOUNCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Moves the windows off the screens of monitors that show the other machine and puts them back.
 #[derive(Debug)]
@@ -249,12 +260,24 @@ impl WindowRescue {
     /// One turn. `hidden` is the EDID identity of the monitors that show the other machine
     /// (the same signal as the displays' guard); a screen of it is not seen by anybody.
     pub fn reconcile(&self, hidden: &BTreeSet<DisplayKey>) {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.reconcile_at(hidden, Instant::now());
+    }
+
+    /// [`Self::reconcile`] at `now`.
+    pub fn reconcile_at(&self, hidden: &BTreeSet<DisplayKey>, now: Instant) {
+        // Before the lock: the elevated mover may try its pipe here.
         let epoch = self.mover.epoch();
-        if epoch != inner.epoch {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if epoch != inner.epoch || inner.hidden != *hidden {
             inner.epoch = epoch;
+            inner.hidden = hidden.clone();
             inner.failed.clear();
+            inner.bounces.clear();
         }
+        inner.bounces.retain(|_, at| {
+            at.retain(|t| now.saturating_duration_since(*t) < BOUNCE_WINDOW);
+            !at.is_empty()
+        });
         if hidden.is_empty() && inner.moved.is_empty() {
             inner.failed.clear();
             self.seen
@@ -328,12 +351,25 @@ impl WindowRescue {
             if !is_hidden(&from) {
                 continue;
             }
+            if inner
+                .bounces
+                .get(&w.id)
+                .is_some_and(|b| b.len() >= MAX_BOUNCES)
+            {
+                tracing::info!(
+                    window = w.id,
+                    "a window keeps going back to a hidden screen; left there"
+                );
+                inner.failed.insert(w.id);
+                continue;
+            }
             let to = Placement {
                 normal: fit(w.normal, from.rect, target.work),
                 state: w.state,
             };
             match self.mover.place(w.id, to) {
                 Ok(after) => {
+                    inner.bounces.entry(w.id).or_default().push(now);
                     inner.moved.insert(
                         w.id,
                         Moved {
@@ -358,6 +394,12 @@ impl WindowRescue {
 }
 
 impl WindowRescue {
+    /// Nothing hidden and nothing moved: a window event has nothing to do.
+    pub fn idle(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.hidden.is_empty() && inner.moved.is_empty()
+    }
+
     /// The screens of the last turn and whether each one is hidden; empty when nothing is.
     pub fn screens_seen(&self) -> Vec<(RescueScreen, bool)> {
         self.seen
@@ -759,6 +801,33 @@ mod tests {
         fake.user_move(1, Rect::new(-1500, 50, 800, 600));
         r.reconcile(&hide());
         assert!(fake.window(1).unwrap().rect.x >= 0);
+    }
+
+    #[test]
+    fn a_window_that_keeps_moving_back_is_left_alone_after_a_few_rescues() {
+        let (fake, r) = setup(vec![win(1, Rect::new(-2000, 100, 800, 600))]);
+        let t = Instant::now();
+        for i in 0..10u64 {
+            r.reconcile_at(&hide(), t + std::time::Duration::from_millis(150 * i));
+            // The app puts itself back where it was.
+            fake.user_move(1, Rect::new(-2000, 100, 800, 600));
+        }
+        assert_eq!(fake.calls().len(), MAX_BOUNCES);
+        // A change of what is hidden gives it another chance.
+        r.reconcile_at(&BTreeSet::new(), t + std::time::Duration::from_secs(2));
+        r.reconcile_at(&hide(), t + std::time::Duration::from_secs(3));
+        assert_eq!(fake.calls().len(), MAX_BOUNCES + 1);
+    }
+
+    #[test]
+    fn rescues_far_apart_are_not_bounces() {
+        let (fake, r) = setup(vec![win(1, Rect::new(-2000, 100, 800, 600))]);
+        let t = Instant::now();
+        for i in 0..6u32 {
+            r.reconcile_at(&hide(), t + BOUNCE_WINDOW * i);
+            fake.user_move(1, Rect::new(-2000, 100, 800, 600));
+        }
+        assert_eq!(fake.calls().len(), 6);
     }
 
     #[test]

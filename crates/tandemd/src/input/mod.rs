@@ -1157,10 +1157,24 @@ fn focus(sh: &Shared, server: Machine) -> bool {
 
 /// The focus for the agent's cursor rescue (T-370).
 async fn publish_focus(sh: Arc<Shared>) {
-    let (tx, mut rx) = watch::channel(focus(&sh, *sh.server.borrow()));
+    let (tx, rx) = watch::channel(focus(&sh, *sh.server.borrow()));
     let _tracker = AbortOnDrop(tokio::spawn(track_focus(sh.clone(), tx)));
+    let agent = sh.agent.clone();
+    mirror_away(rx, move |away| agent.set_input_away(away)).await;
+}
+
+/// Mirrors "the focus is here" (`rx`) as "away" into `set`; when it ends (the engine stops, or
+/// the task is aborted) it leaves `false`: without an engine the local cursor is nobody's.
+async fn mirror_away(mut rx: watch::Receiver<bool>, set: impl Fn(bool)) {
+    struct Reset<F: Fn(bool)>(F);
+    impl<F: Fn(bool)> Drop for Reset<F> {
+        fn drop(&mut self) {
+            (self.0)(false);
+        }
+    }
+    let set = Reset(set);
     loop {
-        sh.agent.set_input_away(!*rx.borrow_and_update());
+        (set.0)(!*rx.borrow_and_update());
         if rx.changed().await.is_err() {
             return;
         }
@@ -1301,6 +1315,32 @@ async fn clipboard(sh: Arc<Shared>, streams: &mut mpsc::UnboundedReceiver<Incomi
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn input_away_goes_back_to_false_when_the_engine_stops() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let away = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = watch::channel(true);
+        let task = {
+            let away = away.clone();
+            tokio::spawn(super::mirror_away(rx, move |a| {
+                away.store(a, Ordering::SeqCst)
+            }))
+        };
+        // The focus goes to the other machine.
+        tx.send_replace(false);
+        for _ in 0..100 {
+            if away.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(away.load(Ordering::SeqCst));
+        // The engine stops with the focus over there.
+        task.abort();
+        let _ = task.await;
+        assert!(!away.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn the_keyboard_is_defined_by_the_user_or_any_hub_report() {
         use super::keyboard_defined as f;
