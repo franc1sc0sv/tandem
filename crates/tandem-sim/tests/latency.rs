@@ -28,6 +28,7 @@ fn opts() -> InputOptions {
         session: SessionConfig {
             heartbeat_interval: Duration::from_millis(100),
             heartbeat_timeout: Duration::from_millis(3000),
+            dead_after: Duration::from_millis(3000),
             latency_every: Duration::from_millis(500),
             ..SessionConfig::default()
         },

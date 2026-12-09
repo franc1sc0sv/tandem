@@ -107,6 +107,7 @@ fn fast() -> InputOptions {
     InputOptions {
         session: SessionConfig {
             heartbeat_timeout: common::session().heartbeat_timeout,
+            dead_after: common::session().dead_after,
             heartbeat_interval: Duration::from_millis(100),
             resync_idle: Duration::from_millis(20),
             resync_every: 8,

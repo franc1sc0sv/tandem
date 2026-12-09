@@ -23,6 +23,7 @@ pub fn session() -> SessionConfig {
     SessionConfig {
         heartbeat_interval: Duration::from_millis(100),
         heartbeat_timeout: Duration::from_secs(6),
+        dead_after: Duration::from_secs(6),
         ..SessionConfig::default()
     }
 }

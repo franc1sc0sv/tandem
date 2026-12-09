@@ -380,3 +380,54 @@ mod busy {
         pc.stop().await;
     }
 }
+
+/// T-366: a link switch hands both sides a stream over the other link; the session moves
+/// to it and keeps going (no end), even after the old link dies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_session_survives_a_link_switch() {
+    let usb4 = link().await;
+    let wifi = link().await;
+    let (ms, ps) = streams(&usb4).await;
+    let mac_cb = FakeClipboard::new();
+    let pc_cb = FakeClipboard::new();
+    let mut mac = ClipDriver::new(mac_cb.clone(), cfg(), true);
+    let mut pc = ClipDriver::new(pc_cb.clone(), cfg(), false);
+    let (mac_tx, mut mac_rx) = tokio::sync::mpsc::unbounded_channel::<ControlStream>();
+    let (pc_tx, mut pc_rx) = tokio::sync::mpsc::unbounded_channel::<ControlStream>();
+    let grace = Duration::from_secs(5);
+    let mac_task = tokio::spawn(async move {
+        let end = mac
+            .run_paths(ms, &mut mac_rx, grace, std::future::pending())
+            .await;
+        (mac, end)
+    });
+    let pc_task = tokio::spawn(async move {
+        let end = pc
+            .run_paths(ps, &mut pc_rx, grace, std::future::pending())
+            .await;
+        (pc, end)
+    });
+
+    mac_cb.copy(Some(ClipContent::text("before")));
+    wait_state(&pc_cb, |s| s.writes.len() == 1).await;
+
+    // The switch: a stream over Wi-Fi for each side, and USB4 goes away.
+    let (ms, ps) = streams(&wifi).await;
+    mac_tx.send(ms).unwrap();
+    pc_tx.send(ps).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    usb4.mac.close("cable unplugged");
+
+    mac_cb.copy(Some(ClipContent::text("after")));
+    wait_state(&pc_cb, |s| s.writes.len() == 2).await;
+    assert_eq!(pc_cb.state().content, Some(ClipContent::text("after")));
+    assert!(!mac_task.is_finished() && !pc_task.is_finished());
+
+    // Without more paths and with the last one gone, it ends once the grace is over.
+    drop((mac_tx, pc_tx));
+    wifi.mac.close("gone");
+    let (_, end) = within(mac_task).await.unwrap();
+    assert!(matches!(end, SyncEnd::Link(_)), "{end}");
+    let (_, end) = within(pc_task).await.unwrap();
+    assert!(matches!(end, SyncEnd::Link(_)), "{end}");
+}

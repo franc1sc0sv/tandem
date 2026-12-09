@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tandem_core::Machine;
 
 use super::cursor::Crossing;
-use super::msg::{MotionDatagram, StreamMsg};
+use super::msg::{MotionDatagram, RemoteState, StreamMsg};
 use crate::event::{Change, HidUsage, InputEvent, KeyState, Pressed, Scroll};
 use crate::geometry::{Layout, Motion, Point};
 
@@ -214,6 +214,16 @@ impl ServerSession {
             Focus::Remote { pos } => Some(pos),
             Focus::Local => None,
         }
+    }
+
+    /// What a client that lost the session needs to start over where the cursor is (T-366):
+    /// its position, the last datagram and the modifiers held. `None` with the focus here.
+    pub fn remote_state(&self) -> Option<RemoteState> {
+        self.remote_cursor().map(|pos| RemoteState {
+            seq: self.seq,
+            pos,
+            modifiers: self.pressed.modifiers(),
+        })
     }
 
     pub fn local_cursor(&self) -> Point {

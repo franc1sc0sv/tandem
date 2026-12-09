@@ -118,9 +118,15 @@ pub fn start(
     }
     // Environments are scanned in the background: they can take a while (WSL starts its distro).
     agent.rescan();
+    // The sessions outlive a link the manager declares dead and redials (T-366).
+    let grace = net.health.session_grace();
     let network = Network::start(agent.clone(), &identity, trust, net)?;
-    let input =
-        input.map(|setup| crate::input::start(agent.clone(), network.active_link(), *setup));
+    let input = input.map(|setup| {
+        let mut setup = *setup;
+        let session = &mut setup.opts.session;
+        session.dead_after = session.dead_after.max(grace);
+        crate::input::start(agent.clone(), network.active_link(), setup)
+    });
     // Destination of file drags (T-121): on Windows, `DoDragDrop`; on macOS,
     // `NSDraggingSession` on the process's main thread, which `main` leaves serving the
     // run loop de AppKit ([`tandem_files::drag_macos::run_app_loop`]).

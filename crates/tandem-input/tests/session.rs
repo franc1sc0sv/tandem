@@ -39,6 +39,7 @@ fn cfg() -> SessionConfig {
     SessionConfig {
         heartbeat_interval: Duration::from_millis(50),
         heartbeat_timeout: Duration::from_millis(400),
+        dead_after: Duration::from_millis(400),
         resync_idle: Duration::from_millis(20),
         resync_every: 8,
         latency_every: Duration::from_millis(250),

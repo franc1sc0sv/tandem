@@ -1,11 +1,14 @@
-//! Drivers: connect the state machines to a `tandem-link` connection.
+//! Drivers: connect the state machines to `tandem-link` connections.
 //!
-//! Each `run` lasts as long as a link lasts. The server opens a stream of its own over
-//! the active link's connection (with its `Hello` exchange) and the client
-//! accepts it; datagrams go over the same connection. It ends when the link
-//! drops, when the other side is silent for more than `heartbeat_timeout` or when `stop`
-//! is met (the link manager announced a change); in every case the
-//! server gives the focus back to its machine and the client releases everything.
+//! The server opens a stream of its own over a connection (with its `Hello` exchange)
+//! and the client accepts it; datagrams go over the same connection. With
+//! [`ServerDriver::run_paths`] / [`ClientDriver::run_paths`] a session outlives its
+//! connection (T-366): each new path (a link switch, a reconnect) gets a new stream that
+//! starts with [`Attach`] and replays what the client had not confirmed, and the session
+//! carries on without releasing anything. Without a path it pauses for up to
+//! [`SessionConfig::dead_after`]. It ends after that, after that much silence, when the server
+//! says `Bye` or when `stop` is met; then the server gives the focus back to its machine and the
+//! client releases everything. `run` / `run_with` serve a single path: the session ends with it.
 //!
 //! Measurement (T-093): the server stamps each event on taking it out of the capture; heartbeats
 //! carry a stamp and echo to estimate the clock offset; the client measures on injecting and
@@ -21,9 +24,12 @@ use tandem_proto::{Hello, InputLatency};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{self, Instant, MissedTickBehavior};
 
+use super::client::PathError;
 use super::cursor::{CursorFeed, CursorTap, sleep_until_opt};
 use super::latency::{Beats, Captured, Histogram, now_us};
-use super::msg::{Datagram, StreamMsg};
+use super::msg::{Attach, Datagram, MotionDatagram, StreamMsg};
+use super::path::{NoPaths, Path, Paths};
+use super::replay::Outbox;
 use super::{Capture, ClientSession, Injector, ServerOutput, ServerSession, SessionConfig};
 use crate::event::InputEvent;
 use crate::geometry::{Layout, Screen};
@@ -41,6 +47,8 @@ pub enum SessionEnd {
     CaptureClosed,
     #[error("the input stream could not be opened: {0}")]
     Open(String),
+    #[error("input stream: {0}")]
+    Path(#[from] PathError),
 }
 
 /// Server: this machine's capture and its state machine.
@@ -225,14 +233,68 @@ impl<C: Capture> ServerDriver<C> {
 
     /// Like [`Self::run`], with the stream opened by `open` (the agent opens it with its
     /// own greeting, to tell it apart from the connection's other streams).
-    /// `open` has [`SessionConfig::heartbeat_timeout`] to finish.
+    /// `open` has [`SessionConfig::heartbeat_timeout`] to finish. A single path: the
+    /// session ends with it.
     pub async fn run_with(
         &mut self,
         conn: &Connection,
         open: impl Future<Output = Result<ControlStream, SessionEnd>>,
         stop: impl Future<Output = ()>,
     ) -> SessionEnd {
-        let end = self.serve(conn, open, stop).await;
+        tokio::pin!(stop);
+        catch_up(&mut self.session, &mut self.events, &self.activity);
+        let opened = tokio::select! {
+            () = &mut stop => Err(SessionEnd::Stopped),
+            r = time::timeout(self.cfg.heartbeat_timeout, open) => match r {
+                Ok(r) => r,
+                Err(_) => Err(SessionEnd::Silent),
+            },
+        };
+        let end = match opened {
+            Ok(stream) => {
+                let first = Path {
+                    conn: conn.clone(),
+                    stream,
+                };
+                let grace = Grace::single(&self.cfg);
+                self.serve(first, &mut NoPaths, grace, stop).await
+            }
+            Err(e) => e,
+        };
+        self.finish(end)
+    }
+
+    /// A session that survives its paths (T-366): it starts on the first one `paths`
+    /// delivers (within [`SessionConfig::heartbeat_timeout`]) and moves to each new one
+    /// keeping the focus, the cursor and what is held. Without a path it pauses (what is
+    /// captured keeps being tracked and the keys wait) for up to
+    /// [`SessionConfig::dead_after`]; only then, or after that much silence, does it end.
+    pub async fn run_paths(
+        &mut self,
+        paths: &mut impl Paths,
+        stop: impl Future<Output = ()>,
+    ) -> SessionEnd {
+        tokio::pin!(stop);
+        catch_up(&mut self.session, &mut self.events, &self.activity);
+        let first = tokio::select! {
+            () = &mut stop => Err(SessionEnd::Stopped),
+            r = time::timeout(self.cfg.heartbeat_timeout, paths.next_path()) => match r {
+                Ok(Some(p)) => Ok(p),
+                Ok(None) => Err(SessionEnd::Stopped),
+                Err(_) => Err(SessionEnd::Silent),
+            },
+        };
+        let end = match first {
+            Ok(first) => {
+                let grace = Grace::paths(&self.cfg);
+                self.serve(first, paths, grace, stop).await
+            }
+            Err(e) => e,
+        };
+        self.finish(end)
+    }
+
+    fn finish(&mut self, end: SessionEnd) -> SessionEnd {
         self.active.send_replace(false);
         for out in self.session.link_lost() {
             let _ = apply_local(&mut self.capture, out);
@@ -242,10 +304,27 @@ impl<C: Capture> ServerDriver<C> {
         end
     }
 
+    /// Serves the session and, however it ends, tells the client if a path is left: a client
+    /// that only saw the stream go quiet would keep what is held until its grace runs out.
     async fn serve(
         &mut self,
-        conn: &Connection,
-        open: impl Future<Output = Result<ControlStream, SessionEnd>>,
+        first: Path,
+        paths: &mut impl Paths,
+        grace: Grace,
+        stop: impl Future<Output = ()>,
+    ) -> SessionEnd {
+        let mut wire = Wire::new(grace);
+        let end = self.serve_on(&mut wire, first, paths, grace, stop).await;
+        wire.bye().await;
+        end
+    }
+
+    async fn serve_on(
+        &mut self,
+        wire: &mut Wire,
+        first: Path,
+        paths: &mut impl Paths,
+        grace: Grace,
         stop: impl Future<Output = ()>,
     ) -> SessionEnd {
         let Self {
@@ -267,21 +346,16 @@ impl<C: Capture> ServerDriver<C> {
         tokio::pin!(stop);
         // What was captured without a session is not replayed: it would cross by itself.
         catch_up(session, events, activity);
-        let mut stream = tokio::select! {
-            () = &mut stop => return SessionEnd::Stopped,
-            r = time::timeout(cfg.heartbeat_timeout, open) => match r {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(e)) => return e,
-                Err(_) => return SessionEnd::Silent,
-            },
-        };
-        catch_up(session, events, activity);
-        active.send_replace(true);
         let sync = |session: &ServerSession| {
             publish(remote, session.is_remote());
             publish(locked, session.is_locked());
             publish(held, session.button_held());
         };
+        // The first path, before anything goes out: the client learns the session from it.
+        if let Err(e) = wire.attach(first, session).await {
+            return e;
+        }
+        active.send_replace(true);
         // The geometry changed while this driver idled (it only follows it in a session): the
         // session starts with the current one, not the one it had when it stopped serving.
         // With the old one a machine whose scene had changed "settled" onto the other machine
@@ -293,9 +367,7 @@ impl<C: Capture> ServerDriver<C> {
             outs = session.set_layout(rx.borrow_and_update().clone());
         }
         outs.extend(session.start());
-        if let Err(e) = apply(session, capture, &mut stream, conn, outs).await {
-            return e.into();
-        }
+        apply(session, capture, wire, outs).await;
         sync(session);
         publish_cursor(cursor, session);
 
@@ -304,11 +376,20 @@ impl<C: Capture> ServerDriver<C> {
         let mut send_hist = Histogram::new();
         let mut heartbeat = time::interval(cfg.heartbeat_interval);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let silence = time::sleep(cfg.heartbeat_timeout);
+        let silence = time::sleep(grace.silence);
         let resync = time::sleep(cfg.resync_idle);
         tokio::pin!(silence, resync);
+        // `false` once whoever hands out the paths will not hand out any more.
+        let mut more = true;
 
         loop {
+            if let Some(end) = wire.over(more) {
+                return end;
+            }
+            if wire.outbox.len() > OUTBOX_MAX {
+                tracing::warn!(kept = wire.outbox.len(), "the client confirms nothing");
+                return SessionEnd::Silent;
+            }
             tokio::select! {
                 biased;
                 () = &mut stop => return SessionEnd::Stopped,
@@ -333,20 +414,32 @@ impl<C: Capture> ServerDriver<C> {
                             send_hist.record(now_us().saturating_sub(d.t_us));
                         }
                     }
-                    let sent = apply(session, capture, &mut stream, conn, outs).await;
+                    apply(session, capture, wire, outs).await;
                     sync(session);
                     publish_cursor(cursor, session);
-                    if let Err(e) = sent {
-                        return e.into();
-                    }
                     resync.as_mut().reset(Instant::now() + cfg.resync_idle);
                 }
-                msg = stream.recv::<StreamMsg>() => match msg {
+                path = paths.next_path(), if more => match path {
+                    Some(path) => match wire.attach(path, session).await {
+                        Ok(()) => {
+                            silence.as_mut().reset(Instant::now() + grace.silence);
+                            // What went out over the old path as movement may not have arrived.
+                            let outs = session.resync();
+                            apply(session, capture, wire, outs).await;
+                        }
+                        Err(e) => tracing::warn!("input: the new path failed at once: {e}"),
+                    },
+                    None => more = false,
+                },
+                msg = wire.recv() => match msg {
                     // Heartbeats and the latency it measures come from the client.
                     Ok(Some(msg)) => {
-                        silence.as_mut().reset(Instant::now() + cfg.heartbeat_timeout);
+                        silence.as_mut().reset(Instant::now() + grace.silence);
                         match msg {
                             StreamMsg::Heartbeat(b) => beats.incoming(b, now_us()),
+                            StreamMsg::Ack(n) => wire.outbox.ack(n),
+                            // The client ended on purpose (its role changed, the agent quits).
+                            StreamMsg::Bye => return TransportError::ControlClosed.into(),
                             StreamMsg::Latency(l) => {
                                 let send = send_hist.take();
                                 tracing::info!(
@@ -364,21 +457,20 @@ impl<C: Capture> ServerDriver<C> {
                             _ => {}
                         }
                     }
+                    // A stream closed cleanly is the client going away, not a broken path: the
+                    // client never closes the stream of the path the server is on otherwise.
                     Ok(None) => return TransportError::ControlClosed.into(),
-                    Err(e) => return e.into(),
+                    Err(e) => wire.lose(e.into()),
                 },
                 _ = heartbeat.tick() => {
                     let beat = StreamMsg::Heartbeat(beats.outgoing(now_us()));
-                    if let Err(e) = stream.send(&beat).await {
-                        return e.into();
-                    }
+                    wire.send_unnumbered(&beat).await;
                 }
-                () = &mut silence => return SessionEnd::Silent,
+                // Nothing heard for the whole grace, with or without a path.
+                () = &mut silence => return wire.lost.take().unwrap_or(SessionEnd::Silent),
                 () = &mut resync, if session.needs_resync() => {
                     let outs = session.resync();
-                    if let Err(e) = apply(session, capture, &mut stream, conn, outs).await {
-                        return e.into();
-                    }
+                    apply(session, capture, wire, outs).await;
                 }
                 () = sleep_until_opt(cursor.as_ref().and_then(CursorFeed::next_due)) => {
                     flush_cursor(cursor, session);
@@ -386,12 +478,9 @@ impl<C: Capture> ServerDriver<C> {
                 layout = next_layout(layouts) => match layout {
                     Some(l) => {
                         let outs = session.set_layout(l);
-                        let sent = apply(session, capture, &mut stream, conn, outs).await;
+                        apply(session, capture, wire, outs).await;
                         sync(session);
                         publish_cursor(cursor, session);
-                        if let Err(e) = sent {
-                            return e.into();
-                        }
                     }
                     // Nobody else publishes geometry: it continues with the last one.
                     None => *layouts = None,
@@ -400,6 +489,170 @@ impl<C: Capture> ServerDriver<C> {
         }
     }
 }
+
+/// Messages kept for a client that confirms nothing: far more than a `dead_after` of typing.
+const OUTBOX_MAX: usize = 65_536;
+
+/// How long a session waits.
+#[derive(Debug, Clone, Copy)]
+struct Grace {
+    /// Silence from the other side that ends the session.
+    silence: Duration,
+    /// Time without any path that ends it. Zero: the session ends with its path.
+    pathless: Duration,
+}
+
+impl Grace {
+    fn single(cfg: &SessionConfig) -> Self {
+        Self {
+            silence: cfg.heartbeat_timeout,
+            pathless: Duration::ZERO,
+        }
+    }
+
+    /// A stall shorter than `dead_after` (a frozen machine, a Wi-Fi spike) only pauses.
+    fn paths(cfg: &SessionConfig) -> Self {
+        Self {
+            silence: cfg.dead_after.max(cfg.heartbeat_timeout),
+            pathless: cfg.dead_after,
+        }
+    }
+}
+
+/// A random session id: the client tells a new session from a new path of the one it
+/// follows. Uniqueness is all it needs.
+fn session_id() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(now_us());
+    h.finish()
+}
+
+/// The server's side of the session's paths: the current one, what the client has not
+/// confirmed yet and, without a path, why it was lost and until when another is waited for.
+struct Wire {
+    grace: Grace,
+    id: u64,
+    /// The epoch of the next path.
+    epoch: u32,
+    path: Option<Path>,
+    /// The previous path, open until the next switch.
+    retired: Option<Path>,
+    outbox: Outbox,
+    lost: Option<SessionEnd>,
+}
+
+impl Wire {
+    fn new(grace: Grace) -> Self {
+        Self {
+            grace,
+            id: session_id(),
+            epoch: 0,
+            path: None,
+            retired: None,
+            outbox: Outbox::default(),
+            lost: None,
+        }
+    }
+
+    /// Moves the session to `path`: its `Attach` and everything not confirmed. The old path
+    /// is dropped only once the new one carried it all.
+    async fn attach(&mut self, mut path: Path, session: &ServerSession) -> Result<(), SessionEnd> {
+        let attach = StreamMsg::Attach(Attach {
+            session: self.id,
+            epoch: self.epoch,
+            first: self.outbox.first(),
+            next: self.outbox.next(),
+            remote: session.remote_state(),
+        });
+        path.stream.send(&attach).await?;
+        for msg in self.outbox.pending() {
+            path.stream.send(msg).await?;
+        }
+        if self.epoch > 0 {
+            tracing::info!(
+                epoch = self.epoch,
+                replayed = self.outbox.len(),
+                "input session moved to another path"
+            );
+        }
+        self.epoch += 1;
+        // The old one stays open until the next switch: the client may still be reading it.
+        self.retired = self.path.replace(path);
+        self.lost = None;
+        Ok(())
+    }
+
+    /// The current path failed: the session waits for another one.
+    fn lose(&mut self, why: SessionEnd) {
+        if self.path.take().is_none() {
+            return;
+        }
+        if !self.grace.pathless.is_zero() {
+            tracing::warn!(
+                "input path lost ({why}): the session waits up to {:?} for another one",
+                self.grace.pathless
+            );
+        }
+        self.lost = Some(why);
+    }
+
+    /// The end, if without a path there is nothing to wait for.
+    fn over(&mut self, more: bool) -> Option<SessionEnd> {
+        if self.path.is_some() || (more && !self.grace.pathless.is_zero()) {
+            return None;
+        }
+        Some(self.lost.take().unwrap_or(SessionEnd::Silent))
+    }
+
+    /// A message that changes the client: it is kept until confirmed.
+    async fn send(&mut self, msg: StreamMsg) {
+        self.outbox.push(msg);
+        self.send_unnumbered(&msg).await;
+    }
+
+    async fn send_unnumbered(&mut self, msg: &StreamMsg) {
+        let Some(path) = self.path.as_mut() else {
+            return;
+        };
+        if let Err(e) = path.stream.send(msg).await {
+            self.lose(e.into());
+        }
+    }
+
+    /// Movement without a path is lost: the exact position goes when the path returns.
+    fn datagram(&mut self, d: MotionDatagram) {
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        let sent = Datagram::Motion(d)
+            .encode()
+            .map_err(TransportError::from)
+            .and_then(|bytes| path.conn.send_datagram(Bytes::from(bytes)));
+        if let Err(e) = sent {
+            self.lose(e.into());
+        }
+    }
+
+    async fn recv(&mut self) -> Result<Option<StreamMsg>, TransportError> {
+        match self.path.as_mut() {
+            Some(path) => path.stream.recv::<StreamMsg>().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Ends the session on purpose: the client releases everything at once instead of
+    /// waiting for another path.
+    async fn bye(&mut self) {
+        if let Some(path) = self.path.as_mut() {
+            let _ = time::timeout(BYE_WAIT, path.stream.send(&StreamMsg::Bye)).await;
+            let _ = path.stream.finish();
+        }
+    }
+}
+
+/// How long the `Bye` may take: on a dead path it is not waited for.
+const BYE_WAIT: Duration = Duration::from_millis(100);
 
 fn publish(tx: &watch::Sender<bool>, value: bool) {
     tx.send_if_modified(|v| {
@@ -468,24 +721,22 @@ async fn next_value<T: Clone>(rx: &mut Option<watch::Receiver<T>>) -> Option<T> 
     }
 }
 
+/// Executes the session's outputs in order. A path that fails does not stop the rest: what
+/// is local (giving the input back) always happens and the messages wait for the next path.
 async fn apply<C: Capture>(
     session: &mut ServerSession,
     capture: &mut C,
-    stream: &mut ControlStream,
-    conn: &Connection,
+    wire: &mut Wire,
     mut outs: Vec<ServerOutput>,
-) -> Result<(), TransportError> {
+) {
     // A refused grab (Secure Event Input) turns into a return to local; that return can
     // not be refused, so it takes one more round at most.
     while !outs.is_empty() {
         let mut refused = false;
         for out in outs {
             match out {
-                ServerOutput::Stream(msg) => stream.send(&msg).await?,
-                ServerOutput::Datagram(d) => {
-                    let bytes = Datagram::Motion(d).encode()?;
-                    conn.send_datagram(Bytes::from(bytes))?;
-                }
+                ServerOutput::Stream(msg) => wire.send(msg).await,
+                ServerOutput::Datagram(d) => wire.datagram(d),
                 local => refused |= !apply_local(capture, local),
             }
         }
@@ -495,7 +746,6 @@ async fn apply<C: Capture>(
             Vec::new()
         };
     }
-    Ok(())
 }
 
 /// A capture failure does not cut the session: it is logged and it goes on, so as not to
@@ -620,14 +870,83 @@ impl<I: Injector> ClientDriver<I> {
 
     /// Like [`Self::run`], with the stream that `accept` delivers (the agent accepts the
     /// connection's streams and passes this one). `accept` has
-    /// [`SessionConfig::heartbeat_timeout`] to finish.
+    /// [`SessionConfig::heartbeat_timeout`] to finish. A single path: the session ends
+    /// with it.
     pub async fn run_with(
         &mut self,
         conn: &Connection,
         accept: impl Future<Output = Result<ControlStream, SessionEnd>>,
         stop: impl Future<Output = ()>,
     ) -> SessionEnd {
-        let end = self.serve(conn, accept, stop).await;
+        tokio::pin!(stop);
+        self.between_sessions();
+        let accepted = tokio::select! {
+            () = &mut stop => Err(SessionEnd::Stopped),
+            r = time::timeout(self.cfg.heartbeat_timeout, accept) => match r {
+                Ok(r) => r,
+                Err(_) => Err(SessionEnd::Silent),
+            },
+        };
+        let end = match accepted {
+            Ok(stream) => {
+                let first = Path {
+                    conn: conn.clone(),
+                    stream,
+                };
+                let grace = Grace::single(&self.cfg);
+                self.serve(first, &mut NoPaths, grace, stop).await
+            }
+            Err(e) => e,
+        };
+        self.finish(end)
+    }
+
+    /// A session that survives its paths (T-366): it starts on `first` (or on the first
+    /// one `paths` delivers) and each new path continues it, without releasing anything. Without
+    /// a path it waits up to [`SessionConfig::dead_after`] with what is held; only then, after
+    /// that much silence or the server's `Bye`, does it end and release everything.
+    pub async fn run_paths(
+        &mut self,
+        first: Option<Path>,
+        paths: &mut impl Paths,
+        stop: impl Future<Output = ()>,
+    ) -> SessionEnd {
+        tokio::pin!(stop);
+        self.between_sessions();
+        let first = match first {
+            Some(p) => Some(p),
+            None => tokio::select! {
+                () = &mut stop => None,
+                p = paths.next_path() => p,
+            },
+        };
+        let end = match first {
+            Some(first) => {
+                let grace = Grace::paths(&self.cfg);
+                self.serve(first, paths, grace, stop).await
+            }
+            None => SessionEnd::Stopped,
+        };
+        self.finish(end)
+    }
+
+    /// What changed between sessions.
+    fn between_sessions(&mut self) {
+        if let Some(rx) = self.screens.as_mut()
+            && rx.has_changed().unwrap_or(false)
+        {
+            let list = rx.borrow_and_update().clone();
+            set_screens(&mut self.session, &mut self.injector, list);
+        }
+        if let Some(rx) = self.displays.as_mut()
+            && rx.has_changed().unwrap_or(false)
+        {
+            rx.borrow_and_update();
+            reread(&mut self.injector);
+        }
+    }
+
+    fn finish(&mut self, end: SessionEnd) -> SessionEnd {
         // Whatever happens with the link, nothing is left pressed.
         let release = self.session.link_lost();
         inject(&mut self.injector, release);
@@ -636,10 +955,26 @@ impl<I: Injector> ClientDriver<I> {
         end
     }
 
+    /// Serves the session and, however it ends, tells the server if a path is left: otherwise
+    /// it would keep the keyboard and mouse captured for the other machine until its grace ran out.
     async fn serve(
         &mut self,
-        conn: &Connection,
-        accept: impl Future<Output = Result<ControlStream, SessionEnd>>,
+        first: Path,
+        paths: &mut impl Paths,
+        grace: Grace,
+        stop: impl Future<Output = ()>,
+    ) -> SessionEnd {
+        let mut wire = ClientWire::new(grace, first);
+        let end = self.serve_on(&mut wire, paths, grace, stop).await;
+        wire.bye().await;
+        end
+    }
+
+    async fn serve_on(
+        &mut self,
+        wire: &mut ClientWire,
+        paths: &mut impl Paths,
+        grace: Grace,
         stop: impl Future<Output = ()>,
     ) -> SessionEnd {
         let Self {
@@ -654,26 +989,9 @@ impl<I: Injector> ClientDriver<I> {
             cfg,
         } = self;
         tokio::pin!(stop);
-        // What changed between sessions.
-        if let Some(rx) = screens.as_mut()
-            && rx.has_changed().unwrap_or(false)
-        {
-            set_screens(session, injector, rx.borrow_and_update().clone());
-        }
-        if let Some(rx) = displays.as_mut()
-            && rx.has_changed().unwrap_or(false)
-        {
-            rx.borrow_and_update();
-            reread(injector);
-        }
-        let mut stream = tokio::select! {
-            () = &mut stop => return SessionEnd::Stopped,
-            r = time::timeout(cfg.heartbeat_timeout, accept) => match r {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(e)) => return e,
-                Err(_) => return SessionEnd::Silent,
-            },
-        };
+        session.new_path();
+        let mut more = true;
+        let mut acked = 0u64;
 
         let mut beats = Beats::new();
         let mut hist = Histogram::new();
@@ -692,34 +1010,56 @@ impl<I: Injector> ClientDriver<I> {
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut report = time::interval_at(Instant::now() + cfg.latency_every, cfg.latency_every);
         report.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let silence = time::sleep(cfg.heartbeat_timeout);
+        let silence = time::sleep(grace.silence);
         tokio::pin!(silence);
 
         loop {
+            if let Some(end) = wire.over(more) {
+                return end;
+            }
             tokio::select! {
                 biased;
                 () = &mut stop => return SessionEnd::Stopped,
-                msg = stream.recv::<StreamMsg>() => match msg {
+                p = paths.next_path(), if more => match p {
+                    Some(p) => {
+                        // The old path is dropped: its late datagrams are not read any more.
+                        wire.set(p);
+                        session.new_path();
+                        silence.as_mut().reset(Instant::now() + grace.silence);
+                    }
+                    None => more = false,
+                },
+                msg = recv(&mut wire.stream) => match msg {
+                    Ok(Some(StreamMsg::Bye)) => return TransportError::ControlClosed.into(),
                     Ok(Some(msg)) => {
-                        silence.as_mut().reset(Instant::now() + cfg.heartbeat_timeout);
+                        silence.as_mut().reset(Instant::now() + grace.silence);
                         if let StreamMsg::Heartbeat(b) = msg {
                             beats.incoming(b, now_us());
                         }
-                        let events = session.on_stream(msg);
-                        let injected = !events.is_empty();
-                        inject(injector, events);
-                        if let (true, StreamMsg::Key { t_us, .. } | StreamMsg::Button { t_us, .. }) = (injected, msg) {
-                            measure(t_us, &beats, &mut hist);
+                        match session.on_message(msg) {
+                            Ok(events) => {
+                                let injected = !events.is_empty();
+                                inject(injector, events);
+                                if let (true, StreamMsg::Key { t_us, .. } | StreamMsg::Button { t_us, .. }) = (injected, msg) {
+                                    measure(t_us, &beats, &mut hist);
+                                }
+                                focus(injector, here, session.is_active());
+                                client_cursor(cursor, session);
+                            }
+                            Err(e) => wire.lose(e.into()),
                         }
-                        focus(injector, here, session.is_active());
-                        client_cursor(cursor, session);
+                        // Confirmed often enough that the server keeps little.
+                        if session.received().saturating_sub(acked) >= ACK_EVERY {
+                            acked = session.received();
+                            wire.send(&StreamMsg::Ack(acked)).await;
+                        }
                     }
-                    Ok(None) => return TransportError::ControlClosed.into(),
-                    Err(e) => return e.into(),
+                    Ok(None) => wire.lose(TransportError::ControlClosed.into()),
+                    Err(e) => wire.lose(e.into()),
                 },
-                dg = conn.read_datagram() => match dg {
+                dg = read_datagram(&wire.conn) => match dg {
                     Ok(bytes) => {
-                        silence.as_mut().reset(Instant::now() + cfg.heartbeat_timeout);
+                        silence.as_mut().reset(Instant::now() + grace.silence);
                         match Datagram::decode(&bytes) {
                             Ok(Datagram::Motion(d)) => {
                                 if let Some(us) = beats.sync().elapsed_since(d.t_us, now_us()) {
@@ -738,12 +1078,14 @@ impl<I: Injector> ClientDriver<I> {
                             Err(e) => tracing::warn!("datagram discarded: {e}"),
                         }
                     }
-                    Err(e) => return e.into(),
+                    Err(e) => wire.lose(e.into()),
                 },
                 _ = heartbeat.tick() => {
                     let beat = StreamMsg::Heartbeat(beats.outgoing(now_us()));
-                    if let Err(e) = stream.send(&beat).await {
-                        return e.into();
+                    wire.send(&beat).await;
+                    if session.received() != acked {
+                        acked = session.received();
+                        wire.send(&StreamMsg::Ack(acked)).await;
                     }
                 }
                 _ = report.tick() => {
@@ -762,12 +1104,11 @@ impl<I: Injector> ClientDriver<I> {
                             "input latency (capture → injection; recv: capture → datagram read)"
                         );
                         latency.send_replace(Some(l));
-                        if let Err(e) = stream.send(&StreamMsg::Latency(l)).await {
-                            return e.into();
-                        }
+                        wire.send(&StreamMsg::Latency(l)).await;
                     }
                 }
-                () = &mut silence => return SessionEnd::Silent,
+                // Nothing heard for the whole grace, with or without a path.
+                () = &mut silence => return wire.lost.take().unwrap_or(SessionEnd::Silent),
                 () = sleep_until_opt(cursor.as_ref().and_then(CursorFeed::next_due)) => {
                     flush_client_cursor(cursor, session);
                 }
@@ -780,6 +1121,95 @@ impl<I: Injector> ClientDriver<I> {
                     None => *displays = None,
                 },
             }
+        }
+    }
+}
+
+/// How many applied messages the client lets pass between two confirmations (besides
+/// the one with each heartbeat).
+const ACK_EVERY: u64 = 256;
+
+async fn recv(stream: &mut Option<ControlStream>) -> Result<Option<StreamMsg>, TransportError> {
+    match stream.as_mut() {
+        Some(s) => s.recv::<StreamMsg>().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Only the current path's: what the old one still brings is not read.
+async fn read_datagram(conn: &Option<Connection>) -> Result<Bytes, TransportError> {
+    match conn.as_ref() {
+        Some(c) => c.read_datagram().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The client's side of the session's paths. The stream and the connection go apart so
+/// that the stream and the datagrams are read at the same time.
+struct ClientWire {
+    grace: Grace,
+    stream: Option<ControlStream>,
+    conn: Option<Connection>,
+    /// The previous path's stream, open until the next switch.
+    retired: Option<ControlStream>,
+    lost: Option<SessionEnd>,
+}
+
+impl ClientWire {
+    fn new(grace: Grace, first: Path) -> Self {
+        Self {
+            grace,
+            stream: Some(first.stream),
+            conn: Some(first.conn),
+            retired: None,
+            lost: None,
+        }
+    }
+
+    fn set(&mut self, path: Path) {
+        // The old stream is kept, not closed: a clean close is how the client says it left,
+        // and the server may still be reading it until it handles its own switch.
+        self.retired = self.stream.replace(path.stream);
+        self.conn = Some(path.conn);
+        self.lost = None;
+    }
+
+    /// The current path broke: the session waits for another one.
+    fn lose(&mut self, why: SessionEnd) {
+        self.conn = None;
+        if self.stream.take().is_none() {
+            return;
+        }
+        if !self.grace.pathless.is_zero() {
+            tracing::warn!(
+                "input path lost ({why}): the session waits up to {:?} for another one",
+                self.grace.pathless
+            );
+        }
+        self.lost = Some(why);
+    }
+
+    fn over(&mut self, more: bool) -> Option<SessionEnd> {
+        if self.stream.is_some() || (more && !self.grace.pathless.is_zero()) {
+            return None;
+        }
+        Some(self.lost.take().unwrap_or(SessionEnd::Silent))
+    }
+
+    async fn send(&mut self, msg: &StreamMsg) {
+        let Some(stream) = self.stream.as_mut() else {
+            return;
+        };
+        if let Err(e) = stream.send(msg).await {
+            self.lose(e.into());
+        }
+    }
+
+    /// The client ends on purpose: the server gives the input back at once.
+    async fn bye(&mut self) {
+        if let Some(stream) = self.stream.as_mut() {
+            let _ = time::timeout(BYE_WAIT, stream.send(&StreamMsg::Bye)).await;
+            let _ = stream.finish();
         }
     }
 }

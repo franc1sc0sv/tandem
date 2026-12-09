@@ -11,8 +11,10 @@
 //!   [`State`](tandem_core::State) does not count. They build the [`Layout`]; it is recomputed live.
 //! - **Session**: the server opens a stream of its own over the active link
 //!   ([`Channel::Input`]) and runs its [`ServerDriver`]; the client receives that stream from the
-//!   other agent and runs its [`ClientDriver`]. When the link changes the session ends
-//!   and starts again over the new one.
+//!   other agent and runs its [`ClientDriver`]. A link switch or a reconnect does not end the
+//!   session (T-366): [`paths::follow_links`] opens a stream over each new link and the
+//!   session moves to it keeping the cursor and what is held; it only ends when no path
+//!   comes back within [`SessionConfig::dead_after`], or the role changes.
 //! - **Hot path** (T-093): both drivers run in a runtime of their own, on their
 //!   own thread, without sharing it with the clipboard, the IPC or the control network.
 //! - **Latency** (T-093): measured by whoever receives the input; both machines publish it
@@ -34,6 +36,7 @@
 pub mod backends;
 pub mod fake;
 pub mod file_drag;
+pub mod paths;
 pub mod screens;
 
 use std::sync::Arc;
@@ -46,7 +49,7 @@ use tandem_clipboard::{ClipConfig, ClipDriver};
 use tandem_core::{Machine, Os};
 use tandem_input::geometry::{Arrangement, Layout, LayoutOptions};
 use tandem_input::session::{
-    ClientDriver, ClientSession, CursorEvent, CursorTap, Follow, FollowConfig, ServerDriver,
+    ClientDriver, ClientSession, CursorEvent, CursorTap, Follow, FollowConfig, Path, ServerDriver,
     ServerSession, SessionConfig, SessionEnd,
 };
 use tandem_input::{HidUsage, Point, Screen};
@@ -1007,20 +1010,30 @@ async fn server(sh: Arc<Shared>) {
             }
             continue;
         }
+        drop(active);
         let me = sh.me;
-        let conn = active.handle.conn.clone();
-        let open = async move {
-            open_channel(&conn, me, Channel::Input)
-                .await
-                .map_err(|e| SessionEnd::Open(e.to_string()))
-        };
+        // Each new link (or connection) is a new path of the same session (T-366).
+        let (paths_tx, mut paths) = mpsc::unbounded_channel();
+        let _follower = AbortOnDrop(tokio::spawn(paths::follow_links(
+            link.clone(),
+            ActiveLink::same,
+            move |l: ActiveLink| async move {
+                let conn = l.handle.conn.clone();
+                open_channel(&conn, me, Channel::Input)
+                    .await
+                    .map(|stream| Path { conn, stream })
+            },
+            paths_tx,
+            sh.opts.retry,
+            sh.opts.session.heartbeat_timeout,
+        )));
         let stop = async {
             tokio::select! {
-                () = until_link_or_role_changes(&mut link, &active, &mut role, me) => {}
+                () = until_role_changes(&mut role, me) => {}
                 () = until_peer_os_changes(&sh, &mut caps, peer) => {}
             }
         };
-        let end = d.run_with(&active.handle.conn, open, stop).await;
+        let end = d.run_paths(&mut paths, stop).await;
         match end {
             SessionEnd::Stopped => {}
             SessionEnd::CaptureClosed => driver = None,
@@ -1049,33 +1062,23 @@ async fn until_peer_os_changes(
     }
 }
 
-/// Ends when the active link is no longer `current` or this machine stops being `me`
-/// as server.
-async fn until_link_or_role_changes(
-    link: &mut watch::Receiver<Option<ActiveLink>>,
-    current: &ActiveLink,
-    role: &mut watch::Receiver<Machine>,
-    me: Machine,
-) {
-    let link_changed = async {
-        loop {
-            changed(link).await;
-            if !link.borrow().as_ref().is_some_and(|l| l.same(current)) {
-                return;
-            }
+/// Ends when this machine stops being `me` as server.
+async fn until_role_changes(role: &mut watch::Receiver<Machine>, me: Machine) {
+    loop {
+        changed(role).await;
+        if *role.borrow() != me {
+            return;
         }
-    };
-    let role_changed = async {
-        loop {
-            changed(role).await;
-            if *role.borrow() != me {
-                return;
-            }
+    }
+}
+
+/// Ends when this machine becomes the server: what it was receiving is released.
+async fn until_server(role: &mut watch::Receiver<Machine>, me: Machine) {
+    loop {
+        changed(role).await;
+        if *role.borrow() == me {
+            return;
         }
-    };
-    tokio::select! {
-        () = link_changed => {}
-        () = role_changed => {}
     }
 }
 
@@ -1105,9 +1108,11 @@ async fn new_client(sh: &Arc<Shared>) -> Result<Client, String> {
 }
 
 /// The client session: injects what arrives over each input stream the
-/// server opens. A new stream replaces the previous one (the server switched link).
+/// server opens. A new stream is a new path of the same session (T-366) or the start of
+/// another one; the driver tells them apart.
 async fn client(sh: Arc<Shared>, mut streams: mpsc::UnboundedReceiver<IncomingChannel>) {
     let mut driver: Option<Client> = None;
+    let mut role = sh.server.subscribe();
     let mut next = streams.recv().await;
     while let Some(inc) = next.take() {
         let d = match driver.as_mut() {
@@ -1130,19 +1135,15 @@ async fn client(sh: Arc<Shared>, mut streams: mpsc::UnboundedReceiver<IncomingCh
         };
         set(&sh.receiving, true);
         let IncomingChannel { conn, stream, .. } = inc;
-        let mut following = None;
-        let stop = async {
-            following = streams.recv().await;
-        };
+        let first = Path { conn, stream };
+        role.borrow_and_update();
+        let stop = until_server(&mut role, sh.me);
         let end = d
-            .run_with(&conn, async { Ok::<_, SessionEnd>(stream) }, stop)
+            .run_paths(Some(first), &mut paths::Incoming(&mut streams), stop)
             .await;
         set(&sh.receiving, false);
         tracing::debug!("input session (receives the keyboard): {end}");
-        next = match following {
-            Some(f) => Some(f),
-            None => streams.recv().await,
-        };
+        next = streams.recv().await;
     }
 }
 
@@ -1269,46 +1270,43 @@ async fn clipboard(sh: Arc<Shared>, streams: &mut mpsc::UnboundedReceiver<Incomi
     let _tracker = AbortOnDrop(tokio::spawn(track_focus(sh.clone(), focus_tx)));
     let focused = *focus_rx.borrow();
     let mut driver = ClipDriver::new(cb, sh.opts.clipboard, focused).with_focus(focus_rx);
+    // A link switch moves the session to the new stream without ending it (T-366).
+    let grace = sh.opts.session.dead_after;
     if sh.me == Machine::A {
-        let mut link = sh.link.clone();
+        let me = sh.me;
         loop {
-            let Some(active) = link.borrow_and_update().clone() else {
-                changed(&mut link).await;
-                continue;
+            // A follower per session: the next one opens over the current link at once.
+            let (tx, mut opened) = mpsc::unbounded_channel();
+            let _follower = AbortOnDrop(tokio::spawn(paths::follow_links(
+                sh.link.clone(),
+                ActiveLink::same,
+                move |l: ActiveLink| async move {
+                    open_channel(&l.handle.conn, me, Channel::Clipboard).await
+                },
+                tx,
+                sh.opts.retry,
+                sh.opts.session.heartbeat_timeout,
+            )));
+            let Some(first) = opened.recv().await else {
+                return;
             };
-            match open_channel(&active.handle.conn, sh.me, Channel::Clipboard).await {
-                Ok(stream) => {
-                    let stop = async {
-                        loop {
-                            changed(&mut link).await;
-                            if !link.borrow().as_ref().is_some_and(|l| l.same(&active)) {
-                                return;
-                            }
-                        }
-                    };
-                    let end = driver.run(stream, stop).await;
-                    if !matches!(end, tandem_clipboard::SyncEnd::Stopped) {
-                        tokio::time::sleep(sh.opts.retry).await;
-                    }
-                }
-                Err(e) => {
-                    tracing::debug!("could not open the clipboard stream: {e}");
-                    tokio::time::sleep(sh.opts.retry).await;
-                }
+            let end = driver
+                .run_paths(first, &mut opened, grace, std::future::pending())
+                .await;
+            if !matches!(end, tandem_clipboard::SyncEnd::Stopped) {
+                tokio::time::sleep(sh.opts.retry).await;
             }
         }
     } else {
-        let mut next = streams.recv().await;
-        while let Some(inc) = next.take() {
-            let mut following = None;
-            let stop = async {
-                following = streams.recv().await;
-            };
-            driver.run(inc.stream, stop).await;
-            next = match following {
-                Some(f) => Some(f),
-                None => streams.recv().await,
-            };
+        while let Some(inc) = streams.recv().await {
+            driver
+                .run_paths(
+                    inc.stream,
+                    &mut paths::Incoming(streams),
+                    grace,
+                    std::future::pending(),
+                )
+                .await;
         }
     }
 }
