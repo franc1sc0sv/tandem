@@ -56,17 +56,9 @@ pub struct LinkRuntime {
 
 impl LinkRuntime {
     pub fn start() -> std::io::Result<Self> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(LINK_WORKERS)
-            .thread_name("tandem-link")
-            // Pings and QUIC I/O ahead of a busy host (T-367).
-            .on_thread_start(|| {
-                tandem_input::priority::raise_current_thread(
-                    tandem_input::priority::ThreadRole::Link,
-                );
-            })
-            .enable_all()
-            .build()?;
+        let rt = link_runtime(LINK_WORKERS, || {
+            tandem_input::priority::raise_current_thread(tandem_input::priority::ThreadRole::Link);
+        })?;
         watch_runtime(rt.handle(), "link runtime");
         Ok(Self {
             handle: rt.handle().clone(),
@@ -77,6 +69,29 @@ impl LinkRuntime {
     pub fn handle(&self) -> Handle {
         self.handle.clone()
     }
+}
+
+thread_local! {
+    /// This thread already ran as a worker of the link runtime and was raised.
+    static RAISED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The link runtime with `raise` run once on each thread that works as one of its async
+/// workers (pings and QUIC I/O ahead of a busy host, T-367). Not `on_thread_start`: that
+/// also runs on the blocking pool, whose `spawn_blocking` work must stay at ordinary
+/// priority. Only workers park and unpark, and a thread that becomes one after a
+/// `block_in_place` is raised on its first unpark.
+fn link_runtime(workers: usize, raise: fn()) -> std::io::Result<Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .thread_name("tandem-link")
+        .on_thread_unpark(move || {
+            if !RAISED.with(|r| r.replace(true)) {
+                raise();
+            }
+        })
+        .enable_all()
+        .build()
 }
 
 impl Drop for LinkRuntime {
@@ -187,6 +202,36 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(200));
         assert!(rx.try_recv().is_err());
+    }
+
+    static RAISES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn count_raise() {
+        RAISES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn only_the_link_runtime_workers_are_raised_not_its_blocking_pool() {
+        let rt = link_runtime(2, count_raise).unwrap();
+        let (worker, blocking) = rt.block_on(async {
+            // Some work so both workers park and unpark.
+            for _ in 0..20 {
+                tokio::spawn(tokio::time::sleep(Duration::from_millis(5)));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let worker = tokio::spawn(async { RAISED.with(std::cell::Cell::get) })
+                .await
+                .unwrap();
+            let blocking = tokio::task::spawn_blocking(|| RAISED.with(std::cell::Cell::get))
+                .await
+                .unwrap();
+            (worker, blocking)
+        });
+        assert!(worker, "a worker runs raised");
+        assert!(!blocking, "spawn_blocking work stays at ordinary priority");
+        let raised = RAISES.load(std::sync::atomic::Ordering::Relaxed);
+        assert!((1..=2).contains(&raised), "once per worker: {raised}");
+        rt.shutdown_background();
     }
 
     #[test]

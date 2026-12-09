@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tandem_core::{Machine, Step};
 use tandem_link::identity::{Identity, PublicKey, TrustStore, TrustedPeer};
 use tandem_link::manager::HealthConfig;
-use tandem_proto::{Link, PeerStatus};
+use tandem_proto::{Hello, Link, Peer, PeerStatus};
 use tandemd::daemon::{self, Backends, Daemon};
 use tandemd::network::NetOptions;
 use tandemd::orchestrator::{LocalSteps, StepFuture};
@@ -131,6 +131,10 @@ struct Seen {
     samples: u32,
     worst_rtt: Duration,
     unanswered: u32,
+    /// Slowest answer of the PC's agent to a new stream (its Hello), as a ping gets.
+    worst_answer: Duration,
+    /// Streams the PC did not answer within [`MAX_RTT`].
+    late: u32,
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -173,10 +177,33 @@ async fn a_blocked_main_runtime_does_not_delay_the_pings() {
 
     // The Mac keeps sampling its view of the link during the block.
     let agent = mac.daemon.agent.clone();
+    let conn = mac
+        .daemon
+        .network
+        .active_link()
+        .borrow()
+        .clone()
+        .expect("the Mac has an active link")
+        .handle
+        .conn;
     let probe = on_mac.spawn(async move {
         let mut seen = Seen::default();
+        let hello = Hello::new(Peer::Agent(Machine::A));
         let until = Instant::now() + BLOCK + Duration::from_millis(500);
         while Instant::now() < until {
+            // What a ping needs from the PC: its network has to answer a new stream. The
+            // link's health (T-365) tolerates a late Pong, so this is measured directly.
+            let asked = Instant::now();
+            match tokio::time::timeout(Duration::from_secs(1), conn.open_control(&hello)).await {
+                Ok(Ok(_stream)) => {
+                    let took = asked.elapsed();
+                    seen.worst_answer = seen.worst_answer.max(took);
+                    if took >= MAX_RTT {
+                        seen.late += 1;
+                    }
+                }
+                _ => seen.late += 1,
+            }
             let status = agent.net_metrics().status();
             let usb4 = status.paths.iter().find(|p| p.link == Link::Usb4);
             match usb4.and_then(|p| p.rtt_us) {
@@ -195,6 +222,8 @@ async fn a_blocked_main_runtime_does_not_delay_the_pings() {
     assert!(seen.samples > 100, "{seen:?}");
     assert_eq!(seen.unanswered, 0, "the PC stopped answering: {seen:?}");
     assert!(seen.worst_rtt < MAX_RTT, "{seen:?}");
+    assert_eq!(seen.late, 0, "the PC answered late: {seen:?}");
+    assert!(seen.worst_answer < MAX_RTT, "{seen:?}");
     assert_eq!(
         before,
         switches(&mac.daemon.agent),
