@@ -382,6 +382,7 @@ fn spawn_engine(
         tokio::spawn(read_screens(sh.clone())),
         tokio::spawn(geometry(sh.clone())),
         tokio::spawn(follow(sh.clone(), presence, focus_rx)),
+        tokio::spawn(publish_focus(sh.clone())),
         tokio::spawn(report(sh.clone())),
         tokio::spawn(permissions(sh.clone())),
         tokio::spawn(status(sh.clone())),
@@ -1151,6 +1152,18 @@ fn focus(sh: &Shared, server: Machine) -> bool {
         !*sh.remote.borrow()
     } else {
         *sh.here.borrow()
+    }
+}
+
+/// The focus for the agent's cursor rescue (T-370).
+async fn publish_focus(sh: Arc<Shared>) {
+    let (tx, mut rx) = watch::channel(focus(&sh, *sh.server.borrow()));
+    let _tracker = AbortOnDrop(tokio::spawn(track_focus(sh.clone(), tx)));
+    loop {
+        sh.agent.set_input_away(!*rx.borrow_and_update());
+        if rx.changed().await.is_err() {
+            return;
+        }
     }
 }
 

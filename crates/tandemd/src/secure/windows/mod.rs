@@ -17,12 +17,14 @@ mod foreground;
 mod host;
 mod manager;
 mod pipe;
+mod placement;
 mod scm;
 
 pub use desktop::WinDesktops;
 pub use foreground::WinForeground;
 pub use manager::{install_service, service_state, uninstall_service};
 pub use pipe::{PipeConnector, run_helper};
+pub use placement::{PlacementPipe, spawn_placement};
 pub use scm::run_service;
 
 /// A kernel handle closed on drop.

@@ -36,6 +36,16 @@ impl Agent {
         tokio::spawn(displays_loop(Arc::downgrade(self)))
     }
 
+    /// The input engine tells where the keyboard and mouse focus is (T-370).
+    pub fn set_input_away(&self, away: bool) {
+        self.input_away
+            .store(away, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn input_away(&self) -> bool {
+        self.input_away.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn display_guard(&self) -> Option<Arc<DisplayGuard>> {
         self.displays
             .read()
@@ -56,8 +66,8 @@ impl Agent {
         }
     }
 
-    /// One turn: this machine's displays follow what each monitor shows.
-    fn reconcile_displays(&self, guard: &DisplayGuard) {
+    /// What each monitor shows now, for this machine's displays.
+    fn shows_now(&self) -> std::collections::BTreeMap<String, Machine> {
         let me = self.machine();
         let mut now = shows(&self.monitors(), &self.desk());
         // A monitor that is off is treated like one showing the other machine (T-349): nobody
@@ -67,10 +77,18 @@ impl Agent {
                 now.insert(id, me.other());
             }
         }
-        let t = Instant::now();
+        now
+    }
+
+    /// Where the display stays on (Windows) its windows are moved to a screen somebody sees.
+    fn rescue_windows(
+        &self,
+        guard: &DisplayGuard,
+        now: &std::collections::BTreeMap<String, Machine>,
+        t: Instant,
+    ) {
+        let me = self.machine();
         let keys = self.monitors.keys();
-        guard.reconcile(me, &now, &keys, t);
-        // Where the display stays on (Windows) its windows are moved to a screen somebody sees.
         let on = |m: Machine| {
             keys.iter()
                 .filter(|(id, _)| now.get(*id) == Some(&m))
@@ -78,6 +96,21 @@ impl Agent {
                 .collect::<BTreeSet<_>>()
         };
         guard.rescue_windows(&on(me.other()), &on(me), t);
+    }
+
+    /// A window appeared, was restored or moved (T-370): only the rescue.
+    fn rescue_turn(&self, guard: &DisplayGuard) {
+        self.rescue_windows(guard, &self.shows_now(), Instant::now());
+    }
+
+    /// One turn: this machine's displays follow what each monitor shows.
+    fn reconcile_displays(&self, guard: &DisplayGuard) {
+        let me = self.machine();
+        let now = self.shows_now();
+        let t = Instant::now();
+        let keys = self.monitors.keys();
+        guard.reconcile(me, &now, &keys, t);
+        self.rescue_windows(guard, &now, t);
         // The built-in display after the external ones: what it does depends on which are on.
         guard.reconcile_builtin(self.desk().builtin_display.of(me), t);
     }
@@ -108,29 +141,84 @@ impl DisplayWake for AgentDisplays {
     }
 }
 
+/// Runs `f` off the runtime's threads (CoreGraphics, SetWindowPlacement can take a moment).
+async fn blocking(agent: &Weak<Agent>, f: fn(&Agent, &DisplayGuard)) -> bool {
+    let Some(a) = agent.upgrade() else {
+        return false;
+    };
+    let Some(guard) = a.display_guard() else {
+        return false;
+    };
+    let turn = tokio::task::spawn_blocking(move || f(&a, &guard));
+    if let Err(e) = turn.await {
+        tracing::warn!("the display turn stopped: {e}");
+    }
+    true
+}
+
 async fn displays_loop(agent: Weak<Agent>) {
     let Some(a) = agent.upgrade() else { return };
     let mut views = a.subscribe_monitors();
     let mut desk = a.subscribe_desk();
+    let rescues = a.display_guard().is_some_and(|g| g.rescues());
     drop(a);
+    // Windows that appear, are restored or move get rescued at once, not at the next sweep
+    // (T-370); a storm of events is one turn per WINDOW_SETTLE.
+    let windows = Arc::new(tokio::sync::Notify::new());
+    let _watch = if rescues {
+        let n = windows.clone();
+        tandem_input::rescue::system_window_watch(Arc::new(move || n.notify_one()))
+    } else {
+        None
+    };
+    let _cursor = rescues.then(|| AbortOnDrop(tokio::spawn(cursor_loop(agent.clone()))));
     loop {
+        if !blocking(&agent, Agent::reconcile_displays).await {
+            return;
+        }
+        let next = tokio::time::Instant::now() + DISPLAYS_EVERY;
+        loop {
+            tokio::select! {
+                r = views.changed() => if r.is_err() { return } else { break },
+                r = desk.changed() => if r.is_err() { return } else { break },
+                () = tokio::time::sleep_until(next) => break,
+                () = windows.notified() => {
+                    if !blocking(&agent, Agent::rescue_turn).await {
+                        return;
+                    }
+                    tokio::time::sleep(WINDOW_SETTLE).await;
+                }
+            }
+        }
+    }
+}
+
+/// How long the window events wait after a rescue turn: an animation is a burst of moves.
+const WINDOW_SETTLE: Duration = Duration::from_millis(150);
+/// How often the local cursor is checked (T-370): cheap, and a cursor nobody sees is lost.
+const CURSOR_EVERY: Duration = Duration::from_millis(100);
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The local cursor never stays on a screen nobody sees, unless the engine has the focus on
+/// the other machine.
+async fn cursor_loop(agent: Weak<Agent>) {
+    let mut every = tokio::time::interval(CURSOR_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
         let Some(a) = agent.upgrade() else { return };
         let Some(guard) = a.display_guard() else {
             return;
         };
-        // CoreGraphics can take a moment: off the runtime's threads.
-        let turn = {
-            let a = a.clone();
-            tokio::task::spawn_blocking(move || a.reconcile_displays(&guard))
-        };
-        drop(a);
-        if let Err(e) = turn.await {
-            tracing::warn!("the display turn stopped: {e}");
-        }
-        tokio::select! {
-            r = views.changed() => if r.is_err() { return },
-            r = desk.changed() => if r.is_err() { return },
-            () = tokio::time::sleep(DISPLAYS_EVERY) => {}
+        if let Some((x, y)) = guard.keep_cursor(!a.input_away()) {
+            tracing::debug!(x, y, "the cursor left a screen nobody sees");
         }
     }
 }

@@ -16,6 +16,8 @@ use tandem_core::DisplayKey;
 
 use crate::geometry::Rect;
 
+pub mod cursor;
+
 /// A top-level window as the system numbers it (the `HWND` on Windows).
 pub type WindowId = u64;
 
@@ -78,6 +80,47 @@ pub trait WindowMover: Send + Sync + std::fmt::Debug {
     fn windows(&self) -> Result<Vec<WindowInfo>, String>;
     /// Places a window and returns how it was left (read back from the system).
     fn place(&self, id: WindowId, to: Placement) -> Result<WindowInfo, MoveError>;
+    /// Changes when what this mover can do changes (the elevated path came up, T-370): the
+    /// windows that failed before are tried again.
+    fn epoch(&self) -> u64 {
+        0
+    }
+}
+
+/// The normal mover first and, for the windows it may not touch (an elevated process, UIPI),
+/// one with more rights (T-370): on Windows, the input helper that runs as SYSTEM in the
+/// user's session. Listing and screens always come from the normal one.
+#[derive(Debug)]
+pub struct EscalatingMover {
+    normal: Arc<dyn WindowMover>,
+    elevated: Arc<dyn WindowMover>,
+}
+
+impl EscalatingMover {
+    pub fn new(normal: Arc<dyn WindowMover>, elevated: Arc<dyn WindowMover>) -> Self {
+        EscalatingMover { normal, elevated }
+    }
+}
+
+impl WindowMover for EscalatingMover {
+    fn screens(&self) -> Result<Vec<RescueScreen>, String> {
+        self.normal.screens()
+    }
+
+    fn windows(&self) -> Result<Vec<WindowInfo>, String> {
+        self.normal.windows()
+    }
+
+    fn place(&self, id: WindowId, to: Placement) -> Result<WindowInfo, MoveError> {
+        match self.normal.place(id, to) {
+            Err(MoveError::Denied) => self.elevated.place(id, to),
+            r => r,
+        }
+    }
+
+    fn epoch(&self) -> u64 {
+        self.normal.epoch().wrapping_add(self.elevated.epoch())
+    }
 }
 
 /// The real mover of this system: Win32 on Windows, none elsewhere (macOS moves its windows).
@@ -88,6 +131,29 @@ pub fn system_window_mover() -> Option<Arc<dyn WindowMover>> {
     }
     #[cfg(not(windows))]
     {
+        None
+    }
+}
+
+/// Watches the system for windows that appear, are restored or move (T-370) and calls
+/// `on_change` on each, from its own thread; dropping the returned value stops it. `None` where
+/// there is nothing to watch (no rescue) or the watch could not start (the 1 s sweep remains).
+pub fn system_window_watch(
+    on_change: Arc<dyn Fn() + Send + Sync>,
+) -> Option<Box<dyn std::any::Any + Send>> {
+    #[cfg(windows)]
+    {
+        match crate::windows::rescue::WindowWatch::start(on_change) {
+            Ok(w) => Some(Box::new(w)),
+            Err(e) => {
+                tracing::info!("window events unavailable, the rescue sweeps every second: {e}");
+                None
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = on_change;
         None
     }
 }
@@ -108,6 +174,23 @@ fn screen_of(r: &Rect, screens: &[RescueScreen]) -> Option<usize> {
         .map(|(i, s)| (i, overlap(r, &s.rect)))
         .max_by_key(|(i, a)| (*a, std::cmp::Reverse(*i)))?;
     (area > 0).then_some(i)
+}
+
+/// The screen a window belongs to: the one its center is on, else the one it is mostly on. The
+/// center decides first so that a window wider than its screen whose middle nobody sees is
+/// rescued too (T-370).
+fn home_of(r: &Rect, screens: &[RescueScreen]) -> Option<usize> {
+    let cx = f64::from(r.x) + f64::from(r.width) / 2.0;
+    let cy = f64::from(r.y) + f64::from(r.height) / 2.0;
+    screens
+        .iter()
+        .position(|s| {
+            cx >= f64::from(s.rect.x)
+                && cx < s.rect.right()
+                && cy >= f64::from(s.rect.y)
+                && cy < s.rect.bottom()
+        })
+        .or_else(|| screen_of(r, screens))
 }
 
 /// `r` taken to `work`: the size clamped to it and the place kept relative to `from`'s corner,
@@ -138,8 +221,10 @@ struct Moved {
 #[derive(Debug, Default)]
 struct Inner {
     moved: BTreeMap<WindowId, Moved>,
-    /// Windows that failed to move: not tried again, and logged once.
+    /// Windows that failed to move: not tried again while the mover's epoch stays the same,
+    /// and logged once.
     failed: BTreeSet<WindowId>,
+    epoch: u64,
 }
 
 /// Moves the windows off the screens of monitors that show the other machine and puts them back.
@@ -147,6 +232,9 @@ struct Inner {
 pub struct WindowRescue {
     mover: Arc<dyn WindowMover>,
     inner: Mutex<Inner>,
+    /// The screens of the last turn and whether each is hidden, for the cursor (T-370). Apart
+    /// from `inner` so that reading it never waits for a turn that places windows.
+    seen: Mutex<Vec<(RescueScreen, bool)>>,
 }
 
 impl WindowRescue {
@@ -154,6 +242,7 @@ impl WindowRescue {
         WindowRescue {
             mover,
             inner: Mutex::new(Inner::default()),
+            seen: Mutex::new(Vec::new()),
         }
     }
 
@@ -161,8 +250,17 @@ impl WindowRescue {
     /// (the same signal as the displays' guard); a screen of it is not seen by anybody.
     pub fn reconcile(&self, hidden: &BTreeSet<DisplayKey>) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let epoch = self.mover.epoch();
+        if epoch != inner.epoch {
+            inner.epoch = epoch;
+            inner.failed.clear();
+        }
         if hidden.is_empty() && inner.moved.is_empty() {
             inner.failed.clear();
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
             return;
         }
         let (screens, windows) = match (self.mover.screens(), self.mover.windows()) {
@@ -173,6 +271,8 @@ impl WindowRescue {
             }
         };
         let is_hidden = |s: &RescueScreen| s.key.is_some_and(|k| hidden.contains(&k));
+        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) =
+            screens.iter().map(|s| (*s, is_hidden(s))).collect();
         let alive: BTreeMap<WindowId, WindowInfo> = windows.iter().map(|w| (w.id, *w)).collect();
         inner.failed.retain(|id| alive.contains_key(id));
 
@@ -221,7 +321,7 @@ impl WindowRescue {
             } else {
                 w.rect
             };
-            let Some(i) = screen_of(&basis, &screens) else {
+            let Some(i) = home_of(&basis, &screens) else {
                 continue;
             };
             let from = screens[i];
@@ -254,6 +354,16 @@ impl WindowRescue {
                 }
             }
         }
+    }
+}
+
+impl WindowRescue {
+    /// The screens of the last turn and whether each one is hidden; empty when nothing is.
+    pub fn screens_seen(&self) -> Vec<(RescueScreen, bool)> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -348,9 +458,21 @@ impl WindowMover for FakeWindowMover {
     }
 
     fn place(&self, id: WindowId, to: Placement) -> Result<WindowInfo, MoveError> {
+        self.place_as(id, to, false)
+    }
+}
+
+impl FakeWindowMover {
+    /// `elevated`: with rights over the denied windows (the helper of T-370).
+    fn place_as(
+        &self,
+        id: WindowId,
+        to: Placement,
+        elevated: bool,
+    ) -> Result<WindowInfo, MoveError> {
         let mut d = self.lock();
         d.calls.push((id, to));
-        if d.denied.contains(&id) {
+        if d.denied.contains(&id) && !elevated {
             return Err(MoveError::Denied);
         }
         if d.busy.contains(&id) {
@@ -370,6 +492,56 @@ impl WindowMover for FakeWindowMover {
             _ => to.normal,
         };
         Ok(*w)
+    }
+}
+
+/// A test double of the elevated path over the same desktop as a [`FakeWindowMover`]: it may
+/// place the denied windows, and it can be down (the helper is not running).
+#[derive(Debug)]
+pub struct FakeElevatedMover {
+    desk: Arc<FakeWindowMover>,
+    up: std::sync::atomic::AtomicBool,
+    epoch: std::sync::atomic::AtomicU64,
+}
+
+impl FakeElevatedMover {
+    pub fn new(desk: Arc<FakeWindowMover>, up: bool) -> Self {
+        FakeElevatedMover {
+            desk,
+            up: std::sync::atomic::AtomicBool::new(up),
+            epoch: std::sync::atomic::AtomicU64::new(u64::from(up)),
+        }
+    }
+
+    /// The helper comes up (a new epoch) or goes away.
+    pub fn set_up(&self, up: bool) {
+        use std::sync::atomic::Ordering;
+        if up && !self.up.swap(true, Ordering::SeqCst) {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        } else if !up {
+            self.up.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+impl WindowMover for FakeElevatedMover {
+    fn screens(&self) -> Result<Vec<RescueScreen>, String> {
+        self.desk.screens()
+    }
+
+    fn windows(&self) -> Result<Vec<WindowInfo>, String> {
+        self.desk.windows()
+    }
+
+    fn place(&self, id: WindowId, to: Placement) -> Result<WindowInfo, MoveError> {
+        if !self.up.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(MoveError::Other("the helper is not running".into()));
+        }
+        self.desk.place_as(id, to, true)
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -543,6 +715,64 @@ mod tests {
         assert_eq!(fake.window(1).unwrap().rect.x, -2000);
     }
 
+    fn escalating(
+        windows: Vec<WindowInfo>,
+        up: bool,
+    ) -> (Arc<FakeWindowMover>, Arc<FakeElevatedMover>, WindowRescue) {
+        let fake = Arc::new(FakeWindowMover::new(screens(), windows));
+        let elevated = Arc::new(FakeElevatedMover::new(fake.clone(), up));
+        let mover = Arc::new(EscalatingMover::new(fake.clone(), elevated.clone()));
+        (fake, elevated, WindowRescue::new(mover))
+    }
+
+    #[test]
+    fn an_elevated_window_is_rescued_through_the_elevated_path() {
+        // Task Manager: the agent's own `SetWindowPlacement` is refused (UIPI).
+        let (fake, _, r) = escalating(vec![win(1, Rect::new(-2000, 100, 800, 600))], true);
+        fake.deny(1);
+        r.reconcile(&hide());
+        assert_eq!(fake.window(1).unwrap().rect, Rect::new(560, 100, 800, 600));
+        // Tried by the agent, then by the helper.
+        assert_eq!(fake.calls().len(), 2);
+        // And it goes back the same way.
+        r.reconcile(&BTreeSet::new());
+        assert_eq!(fake.window(1).unwrap().rect.x, -2000);
+    }
+
+    #[test]
+    fn a_window_that_failed_is_tried_again_when_the_elevated_path_comes_up() {
+        let (fake, elevated, r) = escalating(vec![win(1, Rect::new(-2000, 100, 800, 600))], false);
+        fake.deny(1);
+        r.reconcile(&hide());
+        r.reconcile(&hide());
+        assert_eq!(fake.calls().len(), 1, "a failure is not retried every turn");
+        elevated.set_up(true);
+        r.reconcile(&hide());
+        assert_eq!(fake.window(1).unwrap().rect.x, 560);
+    }
+
+    #[test]
+    fn a_window_put_back_on_the_hidden_screen_is_rescued_again() {
+        // Win+Shift+Arrow or a snap after the rescue.
+        let (fake, r) = setup(vec![win(1, Rect::new(-2000, 100, 800, 600))]);
+        r.reconcile(&hide());
+        fake.user_move(1, Rect::new(-1500, 50, 800, 600));
+        r.reconcile(&hide());
+        assert!(fake.window(1).unwrap().rect.x >= 0);
+    }
+
+    #[test]
+    fn the_screens_seen_say_which_ones_are_hidden() {
+        let (_, r) = setup(vec![]);
+        assert!(r.screens_seen().is_empty());
+        r.reconcile(&hide());
+        let seen = r.screens_seen();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].1 && !seen[1].1);
+        r.reconcile(&BTreeSet::new());
+        assert!(r.screens_seen().is_empty());
+    }
+
     #[test]
     fn a_hung_window_is_rescued_once_it_answers() {
         let (fake, r) = setup(vec![win(1, Rect::new(-2000, 100, 800, 600))]);
@@ -625,6 +855,48 @@ mod tests {
             prop_assert!(got.normal.x >= visible.x && got.normal.right() <= visible.right());
             prop_assert!(got.normal.y >= visible.y && got.normal.bottom() <= visible.bottom());
             prop_assert!(got.rect.x >= visible.x && got.rect.right() <= visible.right());
+        }
+
+        /// After one turn, no window is left with its center on the hidden screen, elevated
+        /// ones included (T-370).
+        #[test]
+        fn after_a_sweep_no_window_is_centered_on_a_hidden_screen(
+            wins in proptest::collection::vec(
+                (-4000i32..4000, -500i32..1800, 1u32..5000, 1u32..2500, 0u8..3, any::<bool>()),
+                0..12,
+            ),
+        ) {
+            let list: Vec<WindowInfo> = wins
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, y, w, h, state, _))| {
+                    let mut win = win(i as u64 + 1, Rect::new(x, y, w, h));
+                    win.state = match state {
+                        0 => ShowState::Normal,
+                        1 => ShowState::Maximized,
+                        _ => ShowState::Minimized,
+                    };
+                    if win.state == ShowState::Minimized {
+                        win.rect = Rect::new(-32000, -32000, 160, 28);
+                    }
+                    win
+                })
+                .collect();
+            let (fake, _, r) = escalating(list.clone(), true);
+            for (i, &(.., denied)) in wins.iter().enumerate() {
+                if denied { fake.deny(i as u64 + 1); }
+            }
+            r.reconcile(&hide());
+            let hidden = screens()[0].rect;
+            for w in list {
+                let now = fake.window(w.id).unwrap();
+                let basis = if now.state == ShowState::Minimized { now.normal } else { now.rect };
+                let cx = f64::from(basis.x) + f64::from(basis.width) / 2.0;
+                let cy = f64::from(basis.y) + f64::from(basis.height) / 2.0;
+                let inside = cx >= f64::from(hidden.x) && cx < hidden.right()
+                    && cy >= f64::from(hidden.y) && cy < hidden.bottom();
+                prop_assert!(!inside, "{now:?} centered on the hidden screen");
+            }
         }
     }
 }

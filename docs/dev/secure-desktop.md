@@ -67,6 +67,17 @@ windows. Tandem solves it with a small SYSTEM service. Code: `crates/tandemd/src
 - The first request on the pipe must be a hello with the protocol version; the helper injects
   nothing for a client that does not send it.
 
+### Window placement (T-370)
+
+The window rescue of T-360 cannot move the windows of elevated processes (Task Manager:
+UIPI). The helper serves a second pipe, `\\.\pipe\tandem-secure-windows-<session>`, with
+the same DACL, high-integrity label, first-instance flag and LocalSystem check on the agent's
+side, and its own hello (`secure::placement`). A thread of the helper attached for good to
+the `Default` desktop (never the input desktop it follows for injection) answers `Place`
+requests with `SetWindowPlacement`, and only for a window its own listing of that desktop has,
+so a UAC prompt or the lock screen is never touched. The agent uses it only when its own call
+is denied; an older service without the pipe just leaves those windows where they are.
+
 ## Limits
 
 - The keyboard and mouse still come through the session agent, which runs in the user's

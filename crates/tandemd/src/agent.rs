@@ -172,6 +172,9 @@ pub struct Agent {
     /// This machine's display of a monitor that shows the other, off (T-341); `None` until
     /// [`Agent::start_displays`].
     displays: std::sync::RwLock<Option<Arc<crate::displays::DisplayGuard>>>,
+    /// The keyboard and mouse focus is on the other machine (T-370): the local cursor is the
+    /// input engine's and the cursor rescue leaves it alone.
+    input_away: std::sync::atomic::AtomicBool,
 }
 
 /// What a start-up migration moved from this machine into the desk (review of #74): its
@@ -448,6 +451,7 @@ impl Agent {
             net: net::NetState::default(),
             cursor: cursor::CursorState::default(),
             displays: std::sync::RwLock::new(None),
+            input_away: std::sync::atomic::AtomicBool::new(false),
             wol: std::sync::RwLock::new(cfg.power.wol.clone()),
             wol_cleared: std::sync::atomic::AtomicBool::new(cfg.power.wol_cleared),
             cfg,

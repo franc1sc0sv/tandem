@@ -242,3 +242,196 @@ impl WindowMover for Win32WindowMover {
         info(h, offset)
     }
 }
+
+/// The cursor of this desktop for the cursor rescue (T-370).
+#[derive(Debug, Clone, Copy)]
+pub struct Win32Cursor;
+
+impl crate::rescue::cursor::CursorMover for Win32Cursor {
+    fn position(&self) -> Option<(i32, i32)> {
+        let mut p = ::windows::Win32::Foundation::POINT::default();
+        // SAFETY: `p` is a valid, writable POINT.
+        unsafe { ::windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) }.ok()?;
+        Some((p.x, p.y))
+    }
+
+    fn move_to(&self, x: i32, y: i32) -> Result<(), String> {
+        // SAFETY: no pointers; physical coordinates (the agent is Per-Monitor-V2, like the
+        // rectangles of the rescue).
+        unsafe { ::windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) }
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// `WinEvent` numbers (winuser.h) the rescue listens to.
+const EVENT_SYSTEM_MOVESIZESTART: u32 = 0x000A;
+const EVENT_SYSTEM_MOVESIZEEND: u32 = 0x000B;
+const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
+const EVENT_OBJECT_SHOW: u32 = 0x8002;
+const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
+/// `OBJID_WINDOW` and `CHILDID_SELF`: the event is about the window itself, not the caret,
+/// the cursor or a part of it.
+const OBJID_WINDOW: i32 = 0;
+const CHILDID_SELF: i32 = 0;
+
+std::thread_local! {
+    static WATCH: std::cell::RefCell<Option<WatchState>> = const { std::cell::RefCell::new(None) };
+}
+
+struct WatchState {
+    on_change: std::sync::Arc<dyn Fn() + Send + Sync>,
+    /// The user drags or resizes a window: its moves wait for the end of the drag.
+    sizing: bool,
+}
+
+/// What a `WinEvent` means for the rescue: worth a turn (`true`) or not.
+fn event_matters(event: u32, h: HWND, object: i32, child: i32, sizing: &mut bool) -> bool {
+    if object != OBJID_WINDOW || child != CHILDID_SELF || h.0.is_null() {
+        return false;
+    }
+    match event {
+        EVENT_SYSTEM_MOVESIZESTART => {
+            *sizing = true;
+            false
+        }
+        EVENT_SYSTEM_MOVESIZEEND => {
+            *sizing = false;
+            true
+        }
+        EVENT_OBJECT_LOCATIONCHANGE if *sizing => false,
+        EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_SHOW | EVENT_SYSTEM_MINIMIZEEND => {
+            use ::windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
+            // SAFETY: a plain query; a stale handle gives another window or null.
+            let root = unsafe { GetAncestor(h, GA_ROOT) };
+            root == h
+        }
+        _ => false,
+    }
+}
+
+/// The `WINEVENTPROC`: out of context, it runs on the thread that set the hook, inside its
+/// `GetMessageW`.
+unsafe extern "system" fn on_event(
+    _hook: ::windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    event: u32,
+    h: HWND,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let notify = WATCH.with(|w| {
+        let mut w = w.borrow_mut();
+        let state = w.as_mut()?;
+        event_matters(event, h, object, child, &mut state.sizing).then(|| state.on_change.clone())
+    });
+    if let Some(f) = notify {
+        f();
+    }
+}
+
+/// The thread that listens to the window events (T-370); dropping it ends the thread.
+pub struct WindowWatch {
+    thread_id: u32,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WindowWatch {
+    pub fn start(on_change: std::sync::Arc<dyn Fn() + Send + Sync>) -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("tandem-window-events".into())
+            .spawn(move || watch_thread(on_change, &tx))?;
+        match rx.recv() {
+            Ok(Ok(thread_id)) => Ok(WindowWatch {
+                thread_id,
+                thread: Some(thread),
+            }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(std::io::Error::other(e))
+            }
+            Err(_) => Err(std::io::Error::other("the window events thread ended")),
+        }
+    }
+}
+
+impl Drop for WindowWatch {
+    fn drop(&mut self) {
+        use ::windows::Win32::Foundation::WPARAM;
+        use ::windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+        // SAFETY: no pointers; the thread created its message queue before handing out its id.
+        let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn watch_thread(
+    on_change: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ready: &std::sync::mpsc::Sender<Result<u32, String>>,
+) {
+    use ::windows::Win32::System::Threading::GetCurrentThreadId;
+    use ::windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
+    use ::windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, WINEVENT_OUTOFCONTEXT,
+        WINEVENT_SKIPOWNPROCESS, WM_USER,
+    };
+
+    WATCH.with(|w| {
+        *w.borrow_mut() = Some(WatchState {
+            on_change,
+            sizing: false,
+        });
+    });
+    let mut msg = MSG::default();
+    // SAFETY: `msg` is valid; it only creates this thread's message queue before the thread id
+    // is handed out, so a WM_QUIT posted by `Drop` is never lost.
+    let _ = unsafe { PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE) };
+    let ranges = [
+        (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+        (EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND),
+        (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
+        (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+    ];
+    let mut hooks = Vec::new();
+    for (min, max) in ranges {
+        // SAFETY: `on_event` has the `WINEVENTPROC` signature; out of context, so it runs on
+        // this thread, which pumps messages below until the hooks are removed.
+        let hook = unsafe {
+            SetWinEventHook(
+                min,
+                max,
+                None,
+                Some(on_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if hook.is_invalid() {
+            for h in hooks {
+                // SAFETY: a hook set above on this thread.
+                let _ = unsafe { UnhookWinEvent(h) };
+            }
+            let _ = ready.send(Err("SetWinEventHook failed".into()));
+            return;
+        }
+        hooks.push(hook);
+    }
+    // SAFETY: no arguments.
+    let thread = unsafe { GetCurrentThreadId() };
+    if ready.send(Ok(thread)).is_ok() {
+        // SAFETY: `msg` is valid for each call; WM_QUIT (0) or an error (-1) ends the loop.
+        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+            // SAFETY: a message just read by GetMessageW.
+            unsafe { DispatchMessageW(&msg) };
+        }
+    }
+    for h in hooks {
+        // SAFETY: a hook set above on this thread.
+        let _ = unsafe { UnhookWinEvent(h) };
+    }
+    WATCH.with(|w| w.borrow_mut().take());
+}

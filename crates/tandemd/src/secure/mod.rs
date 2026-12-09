@@ -29,6 +29,7 @@ use tandem_proto::ModuleState;
 pub mod desktop;
 pub mod helper;
 pub mod install;
+pub mod placement;
 pub mod protocol;
 pub mod routed;
 pub mod supervisor;

@@ -186,7 +186,8 @@ fn start_displays(agent: &Arc<Agent>, paths: &Paths) {
             tandem_input::displays::system_display_power(),
             Some(paths.displays_off_file()),
         )
-        .with_rescue(tandem_input::rescue::system_window_mover()),
+        .with_rescue(crate::displays::system_rescue_mover())
+        .with_cursor(tandem_input::rescue::cursor::system_cursor_mover()),
     );
     match guard.control() {
         tandem_input::displays::DisplayControl::NotNeeded => {}

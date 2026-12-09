@@ -48,13 +48,13 @@ use crate::secure::protocol::MAX_FRAME;
 use crate::secure::routed::{ConnectError, FramedLink, HelperConnector, HelperLink};
 
 /// SYSTEM and administrators, everything; nobody below high integrity may write.
-const HELPER_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;HI)";
+pub(super) const HELPER_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;HI)";
 
 /// A self-relative security descriptor built from SDDL, freed on drop.
-struct Descriptor(PSECURITY_DESCRIPTOR);
+pub(super) struct Descriptor(PSECURITY_DESCRIPTOR);
 
 impl Descriptor {
-    fn from_sddl(sddl: &str) -> io::Result<Self> {
+    pub(super) fn from_sddl(sddl: &str) -> io::Result<Self> {
         let w = wide(sddl);
         let mut sd = PSECURITY_DESCRIPTOR::default();
         // SAFETY: `w` is null-terminated and lives during the call; `sd` is an out pointer
@@ -79,7 +79,7 @@ impl Drop for Descriptor {
     }
 }
 
-fn create_pipe(name: &str, sd: &Descriptor) -> io::Result<Owned> {
+pub(super) fn create_pipe(name: &str, sd: &Descriptor) -> io::Result<Owned> {
     let attrs = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.0.0,
@@ -105,7 +105,7 @@ fn create_pipe(name: &str, sd: &Descriptor) -> io::Result<Owned> {
     Ok(Owned(pipe))
 }
 
-fn wait_client(pipe: &Owned) -> io::Result<()> {
+pub(super) fn wait_client(pipe: &Owned) -> io::Result<()> {
     // SAFETY: live pipe handle, synchronous call (no OVERLAPPED).
     match unsafe { ConnectNamedPipe(pipe.0, None) } {
         Ok(()) => Ok(()),
@@ -134,6 +134,9 @@ pub fn run_helper() -> io::Result<()> {
             err.flush()
         }),
     );
+    // The windows of elevated processes, for the agent's rescue (T-370); after the sink, which
+    // makes the process Per-Monitor-V2 like the agent, so both see the same coordinates.
+    super::placement::spawn_placement(session);
     loop {
         if let Err(e) = wait_client(&pipe) {
             tracing::warn!(error = %e, "waiting for the agent failed");
@@ -199,7 +202,7 @@ impl HelperConnector for PipeConnector {
 }
 
 /// The pipe's server process runs as LocalSystem.
-fn server_is_system(file: &File) -> io::Result<bool> {
+pub(super) fn server_is_system(file: &File) -> io::Result<bool> {
     let mut pid = 0u32;
     // SAFETY: the handle is the client end of a pipe, live while `file` is.
     unsafe { GetNamedPipeServerProcessId(HANDLE(file.as_raw_handle()), &mut pid) }
