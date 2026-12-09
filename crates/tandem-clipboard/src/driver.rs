@@ -38,6 +38,34 @@ impl Default for ClipConfig {
     }
 }
 
+/// Where the next streams of a session come from (T-366): each new path of the link
+/// brings one and the session moves to it without ending.
+pub trait Streams: Send {
+    /// The next stream, or `None` if no more will come. It must be cancel-safe.
+    fn next_stream(&mut self) -> impl Future<Output = Option<ControlStream>> + Send;
+}
+
+impl Streams for mpsc::UnboundedReceiver<ControlStream> {
+    fn next_stream(&mut self) -> impl Future<Output = Option<ControlStream>> + Send {
+        self.recv()
+    }
+}
+
+/// A single stream: none comes after it.
+struct NoStreams;
+
+impl Streams for NoStreams {
+    fn next_stream(&mut self) -> impl Future<Output = Option<ControlStream>> + Send {
+        std::future::pending()
+    }
+}
+
+/// How one stream of a session ended.
+enum Step {
+    End(SyncEnd),
+    Next(ControlStream),
+}
+
 /// Why a session ended.
 #[derive(Debug, thiserror::Error)]
 pub enum SyncEnd {
@@ -137,13 +165,81 @@ impl<C: Clipboard> ClipDriver<C> {
     }
 
     pub async fn run(&mut self, stream: ControlStream, stop: impl Future<Output = ()>) -> SyncEnd {
-        let end = self.serve(stream, stop).await;
+        tokio::pin!(stop);
+        let end = match self.serve(stream, &mut NoStreams, &mut stop).await {
+            Step::End(end) => end,
+            Step::Next(_) => SyncEnd::Stopped,
+        };
+        self.finish(end)
+    }
+
+    /// A session that survives its streams (T-366): each one `streams` delivers replaces
+    /// the current one without ending it (what was on the way is offered or asked for again).
+    /// Without a stream it waits up to `grace` for another; only then does it end. A stream the
+    /// other side closes on purpose ends it at once.
+    pub async fn run_paths(
+        &mut self,
+        first: ControlStream,
+        streams: &mut impl Streams,
+        grace: Duration,
+        stop: impl Future<Output = ()>,
+    ) -> SyncEnd {
+        tokio::pin!(stop);
+        let mut current = Some(first);
+        let mut more = true;
+        let end = loop {
+            let step = match current.take() {
+                Some(stream) => self.serve(stream, streams, &mut stop).await,
+                None => {
+                    if !more {
+                        break SyncEnd::Link(TransportError::ControlClosed);
+                    }
+                    tokio::select! {
+                        biased;
+                        () = &mut stop => Step::End(SyncEnd::Stopped),
+                        s = streams.next_stream() => match s {
+                            Some(s) => Step::Next(s),
+                            None => {
+                                more = false;
+                                continue;
+                            }
+                        },
+                        () = time::sleep(grace) => Step::End(SyncEnd::Link(TransportError::ControlClosed)),
+                    }
+                }
+            };
+            match step {
+                Step::Next(s) => {
+                    tracing::debug!("the clipboard session moved to another path");
+                    current = Some(s);
+                }
+                Step::End(SyncEnd::Stopped) => break SyncEnd::Stopped,
+                // The other side closed the stream on purpose (its clipboard turned off): there
+                // is nothing to wait for. A path that dies gives an error instead.
+                Step::End(e @ SyncEnd::Link(TransportError::ControlClosed)) => break e,
+                Step::End(e) if grace.is_zero() => break e,
+                Step::End(e) => {
+                    tracing::warn!(
+                        "clipboard path lost ({e}): waiting up to {grace:?} for another one"
+                    );
+                }
+            }
+        };
+        self.finish(end)
+    }
+
+    fn finish(&mut self, end: SyncEnd) -> SyncEnd {
         self.stats.send_replace(self.sync.stats());
         tracing::info!("clipboard session ended: {end}");
         end
     }
 
-    async fn serve(&mut self, stream: ControlStream, stop: impl Future<Output = ()>) -> SyncEnd {
+    async fn serve(
+        &mut self,
+        stream: ControlStream,
+        streams: &mut impl Streams,
+        stop: &mut (impl Future<Output = ()> + Unpin),
+    ) -> Step {
         let (mut tx, mut rx) = stream.split();
         let (inbox_tx, mut inbox) = mpsc::unbounded_channel();
         // Reading is separate: while an image is being sent and flow control
@@ -229,12 +325,13 @@ impl<C: Clipboard> ClipDriver<C> {
             }
         };
 
-        tokio::pin!(stop);
         tokio::select! {
             biased;
-            () = &mut stop => SyncEnd::Stopped,
-            end = reader => end,
-            end = main => end,
+            () = stop => Step::End(SyncEnd::Stopped),
+            // Before the old stream: on a switch the other side closes it right after.
+            Some(next) = streams.next_stream() => Step::Next(next),
+            end = reader => Step::End(end),
+            end = main => Step::End(end),
         }
     }
 }

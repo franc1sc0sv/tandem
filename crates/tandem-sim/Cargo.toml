@@ -20,6 +20,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time
 tracing.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 proptest.workspace = true
 tandem-peripherals = { path = "../tandem-peripherals" }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }

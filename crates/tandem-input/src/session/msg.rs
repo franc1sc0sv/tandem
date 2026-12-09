@@ -58,6 +58,54 @@ pub enum StreamMsg {
     Heartbeat(Beat),
     /// From the client to the server: the latency it measured in the last window.
     Latency(InputLatency),
+    /// From the server, first on every stream of a session (T-366): which session and
+    /// which path this is, and where the replay of what the client may not have received starts.
+    Attach(Attach),
+    /// From the client: it applied the first `n` messages of the session that count
+    /// ([`StreamMsg::replayable`]); the server stops keeping them.
+    Ack(u64),
+    /// From the server: it ends the session on purpose (the role or the link went away for
+    /// good). The client releases everything without waiting for another path.
+    Bye,
+}
+
+impl StreamMsg {
+    /// The messages that change the client's state: they are numbered per session and
+    /// the server sends them again on the new path if the old one dropped before the client
+    /// confirmed them. Heartbeats and the rest belong to one path.
+    pub fn replayable(&self) -> bool {
+        matches!(
+            self,
+            Self::Enter { .. }
+                | Self::Leave
+                | Self::Key { .. }
+                | Self::Button { .. }
+                | Self::Sync { .. }
+        )
+    }
+}
+
+/// A session's stream on a path (T-366). The session outlives its connection: a link
+/// switch opens another stream with the same `session` and a higher `epoch`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Attach {
+    pub session: u64,
+    pub epoch: u32,
+    /// Number of the first replayable message that follows on this stream.
+    pub first: u64,
+    /// Number the first message after the replay will have (everything the server sent so far).
+    pub next: u64,
+    /// Where the focus is now, for a client that no longer has the session (it gave up
+    /// waiting): it starts over from this instead of replaying.
+    pub remote: Option<RemoteState>,
+}
+
+/// The cursor on the client, as the server sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RemoteState {
+    pub seq: u64,
+    pub pos: Point,
+    pub modifiers: Modifiers,
 }
 
 /// Datagrams of the connection between agents. It is an enum so that other uses
@@ -143,6 +191,19 @@ mod tests {
                 p99_us: 900,
                 max_us: 3000,
             }),
+            StreamMsg::Attach(Attach {
+                session: u64::MAX,
+                epoch: 3,
+                first: 10,
+                next: 12,
+                remote: Some(RemoteState {
+                    seq: 7,
+                    pos: Point::new(1.5, -2.0),
+                    modifiers: Modifiers::from_iter([ModifierKey::ControlLeft]),
+                }),
+            }),
+            StreamMsg::Ack(42),
+            StreamMsg::Bye,
         ];
         for m in msgs {
             let bytes = tandem_proto::encode(&m).unwrap();

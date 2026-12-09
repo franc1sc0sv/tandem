@@ -5,7 +5,8 @@
 //! release it all when the cursor leaves, when the link drops or changes, or on silence
 //! from the server; otherwise a key would be left stuck. It does no I/O.
 
-use super::msg::{MotionDatagram, StreamMsg};
+use super::msg::{Attach, MotionDatagram, StreamMsg};
+use super::replay::{Inbox, Resume};
 use crate::event::{Change, InputEvent, KeyState, ModifierKey, Pressed};
 use crate::geometry::{Point, Screen};
 
@@ -22,6 +23,18 @@ pub struct ClientSession {
     /// Sequence of the Enter: anything earlier belongs to another visit of the cursor.
     enter_seq: u64,
     pressed: Pressed,
+    /// The session it follows and the epoch of its current path (T-366).
+    attached: Option<(u64, u32)>,
+    inbox: Inbox,
+}
+
+/// A stream the client cannot use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PathError {
+    #[error("a message arrived before the stream said which session it belongs to")]
+    NotAttached,
+    #[error("the stream belongs to an older path of the session")]
+    Stale,
 }
 
 impl ClientSession {
@@ -32,7 +45,71 @@ impl ClientSession {
             last_seq: 0,
             enter_seq: 0,
             pressed: Pressed::new(),
+            attached: None,
+            inbox: Inbox::default(),
         }
+    }
+
+    /// The session it follows, if any.
+    pub fn attached(&self) -> Option<u64> {
+        self.attached.map(|(s, _)| s)
+    }
+
+    /// How many messages of the session it applied: what it confirms ([`StreamMsg::Ack`]).
+    pub fn received(&self) -> u64 {
+        self.inbox.received()
+    }
+
+    /// The server's input arrives over another stream (another path, T-366): nothing on it
+    /// counts until its [`Attach`].
+    pub fn new_path(&mut self) {
+        self.inbox.new_stream();
+    }
+
+    /// A message of the session's stream, numbered: what the old path had already
+    /// delivered is not applied twice.
+    pub fn on_message(&mut self, msg: StreamMsg) -> Result<Vec<InputEvent>, PathError> {
+        match msg {
+            StreamMsg::Attach(a) => self.on_attach(a),
+            m if m.replayable() => match self.inbox.take() {
+                None => Err(PathError::NotAttached),
+                Some(true) => Ok(self.on_stream(m)),
+                Some(false) => Ok(Vec::new()),
+            },
+            m => Ok(self.on_stream(m)),
+        }
+    }
+
+    /// A path of a session. The same session continues as it was (the cursor, what is
+    /// held); another one, or one it can no longer follow, starts over from where the server
+    /// says the focus is.
+    fn on_attach(&mut self, a: Attach) -> Result<Vec<InputEvent>, PathError> {
+        if let Some((session, epoch)) = self.attached
+            && session == a.session
+            && a.epoch <= epoch
+        {
+            return Err(PathError::Stale);
+        }
+        let same = self.attached.is_some_and(|(s, _)| s == a.session);
+        let resume = self.inbox.attach(&a, same);
+        self.attached = Some((a.session, a.epoch));
+        let mut out = Vec::new();
+        if resume == Resume::Restart {
+            out.extend(self.release());
+            if let Some(r) = a.remote {
+                self.last_seq = r.seq;
+                self.enter_seq = r.seq;
+                self.cursor = Some(r.pos);
+                out.push(absolute(r.pos));
+                for m in r.modifiers.iter() {
+                    self.press(ModifierKey::usage(m), &mut out);
+                }
+            }
+            if same {
+                tracing::warn!("input: the session could not continue; it starts over");
+            }
+        }
+        Ok(out)
     }
 
     /// This machine's screens changed.
@@ -105,7 +182,10 @@ impl ClientSession {
             | StreamMsg::Button { .. }
             | StreamMsg::Sync { .. }
             | StreamMsg::Heartbeat(_)
-            | StreamMsg::Latency(_) => {}
+            | StreamMsg::Latency(_)
+            | StreamMsg::Attach(_)
+            | StreamMsg::Ack(_)
+            | StreamMsg::Bye => {}
         }
         out
     }
@@ -133,9 +213,11 @@ impl ClientSession {
         out
     }
 
-    /// The link dropped or changed, or the server stopped giving signs of life: everything is released
-    /// and a new Enter is awaited.
+    /// The session ended (no path for longer than its grace, the server's silence or its
+    /// `Bye`): everything is released and the next session starts from zero.
     pub fn link_lost(&mut self) -> Vec<InputEvent> {
+        self.attached = None;
+        self.inbox.reset();
         self.release()
     }
 
@@ -538,5 +620,104 @@ mod tests {
             inject(out, &mut system)?;
             prop_assert!(system.is_empty());
         }
+    }
+
+    fn attach(session: u64, epoch: u32, first: u64, next: u64) -> StreamMsg {
+        StreamMsg::Attach(Attach {
+            session,
+            epoch,
+            first,
+            next,
+            remote: None,
+        })
+    }
+
+    #[test]
+    fn a_new_path_of_the_same_session_keeps_the_cursor_and_what_is_held() {
+        let mut c = client();
+        assert_eq!(c.on_message(attach(9, 0, 0, 0)), Ok(vec![]));
+        c.on_message(enter(0, 3500.0)).unwrap();
+        c.on_message(key(0x04, KeyState::Pressed)).unwrap();
+        // The path drops; the server replays from the oldest it kept (the Enter).
+        c.new_path();
+        assert_eq!(
+            c.on_message(key(0x05, KeyState::Pressed)),
+            Err(PathError::NotAttached)
+        );
+        assert_eq!(c.on_message(attach(9, 1, 0, 2)), Ok(vec![]));
+        // What was already applied is skipped: no release, no second press.
+        assert_eq!(c.on_message(enter(0, 3500.0)), Ok(vec![]));
+        assert_eq!(c.on_message(key(0x04, KeyState::Pressed)), Ok(vec![]));
+        assert_eq!(c.cursor(), Some(Point::new(3500.0, 100.0)));
+        assert_eq!(
+            c.on_message(key(0x04, KeyState::Released)),
+            Ok(vec![ev_key(0x04, KeyState::Released)])
+        );
+        assert_eq!(c.received(), 3);
+        assert_eq!(c.attached(), Some(9));
+    }
+
+    #[test]
+    fn an_older_path_of_the_session_is_refused() {
+        let mut c = client();
+        c.on_message(attach(9, 2, 0, 0)).unwrap();
+        c.new_path();
+        assert_eq!(c.on_message(attach(9, 1, 0, 0)), Err(PathError::Stale));
+        assert_eq!(c.on_message(attach(9, 2, 0, 0)), Err(PathError::Stale));
+    }
+
+    #[test]
+    fn another_session_releases_and_starts_from_where_the_server_says() {
+        let mut c = client();
+        c.on_message(attach(1, 0, 0, 0)).unwrap();
+        c.on_message(enter(0, 3500.0)).unwrap();
+        c.on_message(key(0x04, KeyState::Pressed)).unwrap();
+        c.new_path();
+        let out = c
+            .on_message(StreamMsg::Attach(Attach {
+                session: 2,
+                epoch: 0,
+                first: 0,
+                next: 3,
+                remote: Some(crate::session::msg::RemoteState {
+                    seq: 5,
+                    pos: Point::new(3600.0, 200.0),
+                    modifiers: Modifiers::from_iter([ModifierKey::ShiftLeft]),
+                }),
+            }))
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                ev_key(0x04, KeyState::Released),
+                absolute(Point::new(3600.0, 200.0)),
+                ev_key(0xE1, KeyState::Pressed),
+            ]
+        );
+        // The replay of the other session is not applied on top.
+        for _ in 0..3 {
+            assert_eq!(c.on_message(key(0x07, KeyState::Pressed)), Ok(vec![]));
+        }
+        assert_eq!(
+            c.on_message(key(0x07, KeyState::Pressed)),
+            Ok(vec![ev_key(0x07, KeyState::Pressed)])
+        );
+        // Datagrams from before its position do not move it back.
+        assert!(c.on_datagram(motion(5, -100.0, 0.0)).is_empty());
+    }
+
+    #[test]
+    fn a_session_that_ends_forgets_its_count() {
+        let mut c = client();
+        c.on_message(attach(1, 0, 0, 0)).unwrap();
+        c.on_message(enter(0, 3500.0)).unwrap();
+        c.link_lost();
+        assert_eq!(c.attached(), None);
+        assert_eq!(c.received(), 0);
+        // The same session (the server kept waiting) does not continue: it starts over.
+        c.new_path();
+        assert_eq!(c.on_message(attach(1, 1, 0, 1)), Ok(vec![]));
+        assert_eq!(c.on_message(enter(0, 3500.0)), Ok(vec![]));
+        assert!(!c.is_active());
     }
 }
