@@ -14,7 +14,7 @@ use tandem_core::Machine;
 use super::cursor::Crossing;
 use super::msg::{MotionDatagram, RemoteState, StreamMsg};
 use crate::event::{Change, HidUsage, InputEvent, KeyState, Pressed, Scroll};
-use crate::geometry::{Layout, Motion, Point};
+use crate::geometry::{Layout, Motion, Point, Side};
 
 /// What the driver has to do, in this order.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -248,10 +248,11 @@ impl ServerSession {
             .unwrap_or_default()
     }
 
-    /// Records that the cursor crossed from `from` to the other machine through the edge facing it.
-    fn crossed(&mut self, from: Machine) {
+    /// Records that the cursor crossed from `from` to the other machine through `edge` (the
+    /// side it left through) or, when the crossing was not a movement, the edge facing it.
+    fn crossed(&mut self, from: Machine, edge: Option<Side>) {
         // Without an edge (the arrangement changed in the meantime) there is no way it crossed.
-        if let Some(edge) = self.layout.facing(from) {
+        if let Some(edge) = edge.or_else(|| self.layout.facing(from)) {
             self.crossings.push(Crossing {
                 from,
                 to: from.other(),
@@ -304,11 +305,13 @@ impl ServerSession {
                 self.local = self.layout.step_within(self.machine, self.local, dx, dy);
             }
             InputEvent::MotionRelative { dx, dy } => {
-                match self.layout.step(self.machine, self.local, dx, dy) {
-                    Motion::Local(p) => self.local = p,
-                    Motion::Cross { to, pos } if to != self.machine => self.enter(pos, out),
+                match self.layout.step_edge(self.machine, self.local, dx, dy) {
+                    (Motion::Local(p), _) => self.local = p,
+                    (Motion::Cross { to, pos }, edge) if to != self.machine => {
+                        self.enter(pos, edge, out)
+                    }
                     // It should not happen: crossing "to itself" is staying.
-                    Motion::Cross { pos, .. } => self.local = pos,
+                    (Motion::Cross { pos, .. }, _) => self.local = pos,
                 }
             }
             InputEvent::Scroll(_) | InputEvent::Modifiers(_) => {}
@@ -366,10 +369,13 @@ impl ServerSession {
             Some(s) => s.to_native(lx, ly),
             None => (lx, ly),
         };
-        let motion = if self.held_in_place() {
-            Motion::Local(self.layout.step_within(remote, pos, rx, ry))
+        let (motion, edge) = if self.held_in_place() {
+            (
+                Motion::Local(self.layout.step_within(remote, pos, rx, ry)),
+                None,
+            )
         } else {
-            self.layout.step(remote, pos, rx, ry)
+            self.layout.step_edge(remote, pos, rx, ry)
         };
         match motion {
             Motion::Local(p) => {
@@ -383,13 +389,13 @@ impl ServerSession {
                 }
                 self.focus = Focus::Remote { pos: p };
             }
-            Motion::Cross { to, pos: back } if to == self.machine => self.leave(back, out),
+            Motion::Cross { to, pos: back } if to == self.machine => self.leave(back, edge, out),
             Motion::Cross { pos: p, .. } => self.focus = Focus::Remote { pos: p },
         }
     }
 
-    fn enter(&mut self, pos: Point, out: &mut Vec<ServerOutput>) {
-        self.crossed(self.machine);
+    fn enter(&mut self, pos: Point, edge: Option<Side>, out: &mut Vec<ServerOutput>) {
+        self.crossed(self.machine, edge);
         self.settled = false;
         self.focus = Focus::Remote { pos };
         self.pending = Pending::default();
@@ -403,8 +409,8 @@ impl ServerSession {
         }));
     }
 
-    fn leave(&mut self, back: Point, out: &mut Vec<ServerOutput>) {
-        self.crossed(self.machine.other());
+    fn leave(&mut self, back: Point, edge: Option<Side>, out: &mut Vec<ServerOutput>) {
+        self.crossed(self.machine.other(), edge);
         self.settled = false;
         self.focus = Focus::Local;
         // What was pending was for the client, which now releases everything.
@@ -498,7 +504,7 @@ impl ServerSession {
                 )
             };
             tracing::info!("a screen of this machine is visible again: the cursor comes back");
-            self.leave(back, &mut out);
+            self.leave(back, None, &mut out);
             return out;
         }
         if let Focus::Remote { pos } = self.focus {
@@ -516,7 +522,7 @@ impl ServerSession {
                 None if self.layout.screens(self.machine).is_empty() => {}
                 None => {
                     let back = self.local;
-                    self.leave(back, &mut out);
+                    self.leave(back, None, &mut out);
                 }
             }
         }
@@ -552,7 +558,7 @@ impl ServerSession {
             f64::from(r.y) + f64::from(r.height) / 2.0,
         );
         tracing::info!("no screen of this machine is visible: the cursor goes to the other one");
-        self.enter(center, out);
+        self.enter(center, None, out);
         self.settled = true;
     }
 
@@ -566,7 +572,7 @@ impl ServerSession {
         if self.is_remote() {
             tracing::warn!("the capture refused the input: the cursor stays on this machine");
             let back = self.local;
-            self.leave(back, &mut out);
+            self.leave(back, None, &mut out);
         }
         out
     }
@@ -1046,6 +1052,45 @@ mod tests {
                 edge: back
             }]
         );
+    }
+
+    #[test]
+    fn with_the_pc_between_two_mac_screens_each_crossing_records_its_own_side() {
+        use crate::geometry::{Arrangement, LayoutOptions, Rect, Screen, ScreenId};
+        // [A1, B, A2] (T-369): B faces A on its left and on its right.
+        let mon = |id: &str, x, y, w, h| Screen::new(id.into(), Rect::new(x, y, w, h), 1.0);
+        let layout = Layout::compute(
+            &Arrangement {
+                a: vec![mon("a1", 0, 0, 1920, 1080), mon("a2", 0, 1080, 1920, 1080)],
+                b: vec![mon("pc", 0, 0, 2560, 1440)],
+                order: vec![
+                    (Machine::A, ScreenId::from("a1")),
+                    (Machine::B, ScreenId::from("pc")),
+                    (Machine::A, ScreenId::from("a2")),
+                ],
+                ..Arrangement::default()
+            },
+            LayoutOptions::default(),
+        )
+        .unwrap();
+        let mut s = ServerSession::new(Machine::B, layout, Point::new(2500.0, 700.0), 4);
+        let crossing = |from: Machine, edge| Crossing {
+            from,
+            to: from.other(),
+            edge,
+        };
+        // Out through B's right edge, into A2; back through A2's left edge.
+        s.handle(rel(100.0, 0.0));
+        assert!(s.is_remote());
+        assert_eq!(s.take_crossings(), [crossing(Machine::B, Side::Right)]);
+        s.handle(rel(-50.0, 0.0));
+        assert!(!s.is_remote());
+        assert_eq!(s.take_crossings(), [crossing(Machine::A, Side::Left)]);
+        // Out through B's left edge, into A1.
+        s.handle(InputEvent::MotionAbsolute { x: 40.0, y: 700.0 });
+        s.handle(rel(-100.0, 0.0));
+        assert!(s.is_remote());
+        assert_eq!(s.take_crossings(), [crossing(Machine::B, Side::Left)]);
     }
 
     #[test]

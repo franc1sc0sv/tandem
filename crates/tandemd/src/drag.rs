@@ -275,10 +275,10 @@ pub trait FileDragBackend: Send + Sync {
     /// The paths being dragged, or `None` if there is no file drag.
     fn file_drag(&self) -> Option<Vec<PathBuf>>;
 
-    /// Where the crossing edge is (the detector's strip); `None` if it cannot be crossed.
-    /// Detectors that do not need a window (macOS reads the drag pasteboard) leave it
-    /// ignore it.
-    fn set_edge(&self, _edge: Option<(PxRect, StripEdge)>) {}
+    /// Where the crossing edges are (one detector strip each); empty if it cannot be crossed.
+    /// A custom order can have several (T-369). Detectors that do not need a window (macOS
+    /// reads the drag pasteboard) ignore it.
+    fn set_edge(&self, _edges: Vec<(PxRect, StripEdge)>) {}
 
     /// Copies `local` to `remote` on the other machine.
     fn upload<'a>(
@@ -347,7 +347,7 @@ impl TunnelUploader {
 }
 
 /// How to move the detector's strip.
-type EdgeFn = Box<dyn Fn(Option<(PxRect, StripEdge)>) + Send + Sync>;
+type EdgeFn = Box<dyn Fn(Vec<(PxRect, StripEdge)>) + Send + Sync>;
 
 /// [`FileDragBackend`] with a system [`DragDetector`] and the agent's tunnel.
 pub struct SystemFileDrag<D> {
@@ -368,7 +368,7 @@ impl<D: DragDetector + Send + Sync> SystemFileDrag<D> {
     /// How to move the detector's strip when the crossing edge changes.
     pub fn with_edge(
         mut self,
-        f: impl Fn(Option<(PxRect, StripEdge)>) + Send + Sync + 'static,
+        f: impl Fn(Vec<(PxRect, StripEdge)>) + Send + Sync + 'static,
     ) -> Self {
         self.edge = Some(Box::new(f));
         self
@@ -380,9 +380,9 @@ impl<D: DragDetector + Send + Sync> FileDragBackend for SystemFileDrag<D> {
         self.detector.file_drag()
     }
 
-    fn set_edge(&self, edge: Option<(PxRect, StripEdge)>) {
+    fn set_edge(&self, edges: Vec<(PxRect, StripEdge)>) {
         if let Some(f) = &self.edge {
-            f(edge);
+            f(edges);
         }
     }
 

@@ -515,13 +515,18 @@ impl Agent {
             clock.history = std::mem::take(&mut clock.history).swapped();
             let synced = clock.stamp.rev > 0;
             self.desk.send_modify(|d| {
-                let arrangement = d.arrangement.clone();
+                let before = d.arrangement.as_ref().map(|a| (a.a_side, a.align));
                 *d = std::mem::take(d).swap_sides();
                 // An arrangement that never synced is not a physical place to preserve: it is the
                 // one there was with the new sides. Flipping it would leave both new installations
                 // with A on the right. Without a declared arrangement there is nothing to flip.
-                if !synced {
-                    d.arrangement = arrangement;
+                // The custom order stays swapped: it names screens, and they changed machine
+                // with the sides (T-369).
+                if !synced
+                    && let (Some(arr), Some((a_side, align))) = (d.arrangement.as_mut(), before)
+                {
+                    arr.a_side = a_side;
+                    arr.align = align;
                 }
             });
         }
@@ -2670,6 +2675,41 @@ pub(crate) mod tests {
         assert_eq!(
             (arr.a_side, arr.align),
             (Side::Left, tandem_core::Align::Start)
+        );
+    }
+
+    /// Review of PR #239: an arrangement that never synced keeps its side and alignment, but its
+    /// custom order names screens, which do change machine with the sides: the Mac's screens
+    /// must stay the Mac's.
+    #[test]
+    fn an_unsynced_custom_order_follows_its_screens_when_changing_side() {
+        use tandem_core::ScreenRef;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = fixtures::desk_with_wol();
+        cfg.desk.arrangement = Some(tandem_core::Arrangement {
+            a_side: Side::Left,
+            align: tandem_core::Align::Start,
+            order: vec![
+                ScreenRef::new(Machine::B, "pc-1"),
+                ScreenRef::new(Machine::A, "mac-34"),
+            ],
+        });
+        // Rewritten from an old format, not edited by hand: no version yet.
+        cfg.legacy_desk = true;
+        let a = Agent::new(cfg, StateStore::new(dir.path().join("state.json")));
+        assert_eq!(a.desk_sync().stamp.rev, 0, "never synced");
+        a.adopt_side(Machine::B);
+        let arr = a.desk().arrangement.unwrap();
+        assert_eq!(
+            (arr.a_side, arr.align),
+            (Side::Left, tandem_core::Align::Start)
+        );
+        assert_eq!(
+            arr.order,
+            [
+                ScreenRef::new(Machine::A, "pc-1"),
+                ScreenRef::new(Machine::B, "mac-34"),
+            ]
         );
     }
 }
