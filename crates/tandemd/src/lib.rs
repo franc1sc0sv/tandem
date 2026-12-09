@@ -34,6 +34,7 @@
 //! - [`instance`]: the lock that keeps one agent per data directory (T-343).
 //! - [`logging`]: `tracing` to stdout and to a file.
 //! - [`exit`]: the last log line before the process ends (T-334).
+//! - [`stall`]: the network's own runtime and the stall watchdog (T-367).
 //! - `sim` (feature `sim-backends`): simulated steps to test the binary without hardware.
 //! - [`test_ports`]: loopback ports for tests with real agents.
 
@@ -69,6 +70,7 @@ pub mod power;
 pub mod secure;
 #[cfg(feature = "sim-backends")]
 pub mod sim;
+pub mod stall;
 pub mod store;
 pub mod test_ports;
 pub mod tunnels;

@@ -39,6 +39,8 @@ impl Exit {
         } else {
             tracing::error!("{self}");
         }
+        // The log is written by a thread of its own: the line must be on disk before exit.
+        crate::logging::flush();
         code
     }
 }

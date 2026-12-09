@@ -12,6 +12,7 @@
 //! - [`monitor`]: the inputs of a compatible monitor.
 //! - [`link`]: a shared monitor's link state: what it shows, its cables and its power (T-349).
 //! - [`scene`]: scenes (D6) and how they are applied.
+//! - [`stall`]: the watchdog that explains in the log what froze the agent (T-367).
 
 pub mod data;
 pub mod desk;
@@ -21,6 +22,7 @@ pub mod model;
 pub mod monitor;
 pub mod plan;
 pub mod scene;
+pub mod stall;
 pub mod state;
 pub mod txn;
 

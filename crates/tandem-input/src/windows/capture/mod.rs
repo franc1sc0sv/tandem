@@ -558,6 +558,45 @@ mod tests {
         assert!(max < Duration::from_millis(50), "max {max:?}");
     }
 
+    /// T-367: the hook callback only decides and queues. A pipeline that takes 5 ms per
+    /// event (a slow sink) never makes a callback wait: Windows would make every
+    /// `SendInput` of the system wait for it, the injected events included.
+    #[test]
+    fn a_slow_consumer_does_not_delay_the_hook_callback() {
+        let (tx, rx) = mpsc::channel();
+        let consumer = std::thread::spawn(move || {
+            let mut control = FakeControl::default();
+            let config = CaptureConfig::default();
+            run_pipeline(
+                &rx,
+                &mut control,
+                &mut |_| std::thread::sleep(Duration::from_millis(5)),
+                &config,
+            );
+        });
+        let mut filter = HookFilter::new();
+        let mut worst = Duration::ZERO;
+        for i in 0..200u32 {
+            let hook = key(0x1E, if i % 2 == 0 { 0 } else { LLKHF_UP }, i);
+            let started = Instant::now();
+            hook_step(&mut filter, false, &tx, |f, grab| {
+                let verdict = f.keyboard(grab, &hook);
+                (
+                    verdict,
+                    HookEvent::Keyboard {
+                        hook,
+                        swallowed: verdict == Verdict::Swallow,
+                    },
+                )
+            });
+            worst = worst.max(started.elapsed());
+        }
+        // 200 events take the consumer 1 s; each callback, microseconds.
+        assert!(worst < Duration::from_millis(5), "{worst:?}");
+        drop(tx);
+        consumer.join().unwrap();
+    }
+
     /// T-093: a hook that Windows silently removes (Raw Input still sees real input
     /// and the hook no longer does) is reinstalled in time, with a real clock; while the hook
     /// lived, never. The deadline is one to two `hook_timeout`s: during the first, a real

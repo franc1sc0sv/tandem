@@ -156,10 +156,14 @@ impl HotPath {
             .enable_all()
             .build()?;
         let handle = rt.handle().clone();
+        crate::stall::watch_runtime(&handle, "input runtime");
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let thread = std::thread::Builder::new()
             .name("tandem-input".into())
             .spawn(move || {
+                tandem_input::priority::raise_current_thread(
+                    tandem_input::priority::ThreadRole::InputRuntime,
+                );
                 rt.block_on(async {
                     let _ = stopped.await;
                 });

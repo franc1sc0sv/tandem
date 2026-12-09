@@ -113,9 +113,11 @@ impl ThreadedInjector {
     /// Starts the thread with `inner`. `name` is the thread's name.
     pub fn spawn<I: Injector + 'static>(inner: I, name: &str) -> std::io::Result<Self> {
         let shared = Arc::new(Shared::default());
+        // An injection that takes longer than the watchdog's threshold is logged (T-367).
+        let pulse = tandem_core::stall::global().thread(format!("injection thread ({name})"));
         let thread = std::thread::Builder::new().name(name.to_owned()).spawn({
             let shared = Arc::clone(&shared);
-            move || run(inner, &shared)
+            move || run(inner, &shared, &pulse)
         })?;
         Ok(Self {
             shared,
@@ -159,7 +161,7 @@ impl Injector for ThreadedInjector {
     }
 }
 
-fn run<I: Injector>(mut inner: I, shared: &Shared) {
+fn run<I: Injector>(mut inner: I, shared: &Shared, pulse: &tandem_core::stall::Pulse) {
     raise_priority();
     let mut wait = Histogram::new();
     let mut report_at = Instant::now() + REPORT_EVERY;
@@ -184,6 +186,7 @@ fn run<I: Injector>(mut inner: I, shared: &Shared) {
                 }
             }
         };
+        let busy = pulse.busy();
         let result = match job {
             Job::Inject(event) => inner
                 .inject(&event)
@@ -191,6 +194,7 @@ fn run<I: Injector>(mut inner: I, shared: &Shared) {
             Job::Refresh => inner.refresh().map_err(|e| (None, e.to_string())),
             Job::Focus(here) => inner.set_focus(here).map_err(|e| (None, e.to_string())),
         };
+        drop(busy);
         let now = Instant::now();
         if let Job::Inject(_) = job {
             wait.record(now.saturating_duration_since(queued).as_micros() as u64);
@@ -221,14 +225,11 @@ fn report(wait: &mut Histogram, coalesced: u64) {
     }
 }
 
-/// The injection thread goes before ordinary work: a late cursor is what the user notices.
-#[cfg(windows)]
+/// The injection thread goes before ordinary work: a late cursor is what the user notices
+/// (Windows `THREAD_PRIORITY_HIGHEST`, macOS user-interactive QoS; T-367).
 fn raise_priority() {
-    crate::windows::raise_thread_priority();
+    crate::priority::raise_current_thread(crate::priority::ThreadRole::Injection);
 }
-
-#[cfg(not(windows))]
-fn raise_priority() {}
 
 #[cfg(test)]
 mod tests {

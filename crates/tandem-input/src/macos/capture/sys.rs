@@ -443,7 +443,11 @@ impl MacCapture {
         let thread_stop = stop.clone();
         let thread = std::thread::Builder::new()
             .name("tandem-macos-tap".into())
-            .spawn(move || tap_thread(thread_grab, thread_natural, sink, thread_stop, ready_tx))
+            .spawn(move || {
+                // Ahead of a busy host (T-367): the tap delays the system's input while it runs.
+                crate::priority::raise_current_thread(crate::priority::ThreadRole::Hooks);
+                tap_thread(thread_grab, thread_natural, sink, thread_stop, ready_tx)
+            })
             .map_err(|e| CaptureError::Thread(e.to_string()))?;
         match ready_rx.recv() {
             Ok(Ok(run_loop)) => Ok(Self {

@@ -113,6 +113,9 @@ struct HookCtx {
     tx: Sender<HookEvent>,
     grab: Arc<AtomicBool>,
     filter: RefCell<HookFilter>,
+    /// While a callback or a message is handled: a long one makes every `SendInput` of
+    /// the system wait, so the watchdog logs it (T-367).
+    pulse: tandem_core::stall::Pulse,
 }
 
 impl HookCtx {
@@ -124,6 +127,7 @@ impl HookCtx {
         let Ok(mut filter) = self.filter.try_borrow_mut() else {
             return false;
         };
+        let _busy = self.pulse.busy();
         hook_step(&mut filter, grab, &self.tx, decide)
     }
 }
@@ -370,6 +374,7 @@ fn hook_thread(
             tx,
             grab,
             filter: RefCell::new(HookFilter::new()),
+            pulse: tandem_core::stall::global().thread("hook thread"),
         });
     });
 
@@ -382,6 +387,7 @@ fn hook_thread(
         }
     };
     let mut hooks = Some(hooks);
+    let pulse = CTX.with(|c| c.get().map(|ctx| ctx.pulse.clone()));
     // SAFETY: no parameters.
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
 
@@ -391,6 +397,7 @@ fn hook_thread(
         if r.0 == 0 || r.0 == -1 {
             break;
         }
+        let _busy = pulse.as_ref().map(tandem_core::stall::Pulse::busy);
         if msg.hwnd.is_invalid() && msg.message == WM_REINSTALL {
             // The old ones are removed first so as not to receive each event twice.
             drop(hooks.take());

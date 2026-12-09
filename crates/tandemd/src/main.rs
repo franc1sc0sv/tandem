@@ -245,6 +245,21 @@ fn run(
         .enable_all()
         .build()
         .context("could not create the runtime")?;
+    // The network on a runtime of its own and a watchdog over all of them (T-367): a call
+    // that blocks the main runtime cannot hold the pings back, and any stall is logged.
+    let link_rt =
+        tandemd::stall::LinkRuntime::start().context("could not create the link runtime")?;
+    tandemd::stall::watch_runtime(rt.handle(), "main runtime");
+    #[cfg(windows)]
+    tandemd::stall::opt_out_of_power_throttling();
+    // Above a starved host (WSL renders and builds on the PC): priority and working set.
+    tandem_input::priority::raise_process(
+        &tandem_input::priority::SystemScheduler,
+        &tandem_input::priority::ProcessPlan::default(),
+    );
+    if let Err(e) = tandemd::stall::start_watchdog() {
+        tracing::warn!("no stall watchdog: {e}");
+    }
     rt.block_on(async {
         // The signals before anything answers on the IPC: a stop sent once the agent is
         // reachable (launchd's SIGTERM, a test) waits for the orderly shutdown instead of
@@ -254,7 +269,8 @@ fn run(
         let endpoint = ipc::default_endpoint(&paths.data_dir)?;
         let listener = ipc::bind(&endpoint).await?;
         tracing::info!("IPC listening on {}", endpoint.display());
-        let (backends, net) = backends(&args, &paths);
+        let (backends, mut net) = backends(&args, &paths);
+        net.runtime = Some(link_rt.handle());
         let daemon = daemon::start(cfg, &paths, backends, net)?;
         daemon.agent.set_generated(generated);
         if let Some(opener) = &opener {
