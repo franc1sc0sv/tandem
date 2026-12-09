@@ -109,17 +109,11 @@ mod tests {
     }
 
     fn silent_peer() -> PeerStatus {
-        PeerStatus::Paired {
-            name: "Mac".into(),
-            link: None,
-        }
+        PeerStatus::paired("Mac", None)
     }
 
     fn live_peer() -> PeerStatus {
-        PeerStatus::Paired {
-            name: "Mac".into(),
-            link: Some(Link::Wifi),
-        }
+        PeerStatus::paired("Mac", Some(Link::Wifi))
     }
 
     fn offer() -> Vec<SocketAddr> {

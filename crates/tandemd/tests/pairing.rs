@@ -417,22 +417,8 @@ async fn start_compare_confirm_and_both_are_paired() {
     assert!(pc.trusted(&mac_id));
 
     // Without restarting, each follows the other over the fixed link and the state changes.
-    until_peer(
-        &mac.agent,
-        PeerStatus::Paired {
-            name: "PC".into(),
-            link: Some(Link::Usb4),
-        },
-    )
-    .await;
-    until_peer(
-        &pc.agent,
-        PeerStatus::Paired {
-            name: "Mac".into(),
-            link: Some(Link::Usb4),
-        },
-    )
-    .await;
+    until_peer(&mac.agent, PeerStatus::paired("PC", Some(Link::Usb4))).await;
+    until_peer(&pc.agent, PeerStatus::paired("Mac", Some(Link::Usb4))).await;
     let mut st = mac.agent.subscribe();
     within(st.wait_for(|s| s.on.b)).await.unwrap();
     let txn = within(async {
@@ -578,10 +564,7 @@ async fn unpairing_from_the_ui() {
     pc.until_pairing(comparing).await;
     assert_eq!(mac.ask(UiCommand::ConfirmPairing).await, Reply::Done);
     assert_eq!(pc.ask(UiCommand::ConfirmPairing).await, Reply::Done);
-    let usb4 = |name: &str| PeerStatus::Paired {
-        name: name.into(),
-        link: Some(Link::Usb4),
-    };
+    let usb4 = |name: &str| PeerStatus::paired(name, Some(Link::Usb4));
     until_peer(&mac.agent, usb4("PC")).await;
     until_peer(&pc.agent, usb4("Mac")).await;
 
@@ -614,10 +597,7 @@ async fn unpairing_with_the_other_machine_offline() {
     pc.until_pairing(comparing).await;
     assert_eq!(mac.ask(UiCommand::ConfirmPairing).await, Reply::Done);
     assert_eq!(pc.ask(UiCommand::ConfirmPairing).await, Reply::Done);
-    let usb4 = |name: &str| PeerStatus::Paired {
-        name: name.into(),
-        link: Some(Link::Usb4),
-    };
+    let usb4 = |name: &str| PeerStatus::paired(name, Some(Link::Usb4));
     until_peer(&mac.agent, usb4("PC")).await;
     until_peer(&pc.agent, usb4("Mac")).await;
     assert!(mac.trusted(&pc_id));
@@ -945,14 +925,7 @@ async fn a_rejection_before_the_other_saves_the_pairing_does_not_unpair() {
     let pc = start_trusting(Machine::B, &pc_id, &mac_id, (pc_port, mac_port))
         .await
         .unwrap_or_else(|_| panic!("port {pc_port} taken"));
-    until_peer(
-        &mac.agent,
-        PeerStatus::Paired {
-            name: "PC".into(),
-            link: Some(Link::Usb4),
-        },
-    )
-    .await;
+    until_peer(&mac.agent, PeerStatus::paired("PC", Some(Link::Usb4))).await;
     assert!(mac.trusted(&pc_id));
     pc.stop().await;
     mac.stop().await;
@@ -1028,10 +1001,7 @@ async fn forgetting_a_stale_pair_and_pairing_again_works() {
     assert_eq!(code_of(&m), code_of(&p));
     assert_eq!(mac.ask(UiCommand::ConfirmPairing).await, Reply::Done);
     assert_eq!(pc.ask(UiCommand::ConfirmPairing).await, Reply::Done);
-    let usb4 = |name: &str| PeerStatus::Paired {
-        name: name.into(),
-        link: Some(Link::Usb4),
-    };
+    let usb4 = |name: &str| PeerStatus::paired(name, Some(Link::Usb4));
     until_peer(&mac.agent, usb4("PC")).await;
     until_peer(&pc.agent, usb4("Mac")).await;
     assert!(pc.trusted(&new_mac_id));

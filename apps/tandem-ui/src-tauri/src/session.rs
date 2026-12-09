@@ -19,11 +19,11 @@ use tandem_core::{
     Shortcuts, Side, State, Step,
 };
 use tandem_proto::{
-    AgentToUi, Capabilities, CursorSample, DeskCapabilities, DragStatus, EnvKind, Environment,
-    Hardware, InputPermission, InputStatus, KeyProbeStatus, Link, LocalNetwork, ModuleId,
-    ModuleInfo, ModuleState, MonitorView, NetworkStatus, OutputWatch, PairingStatus, PathState,
-    PeerStatus, PowerEvent, Reply, Resources, ScreenRect, SetupInfo, TunnelId, TxnEvent, UiCommand,
-    UpdateStatus,
+    AgentToUi, Capabilities, Connection, CursorSample, Degraded, DeskCapabilities, Disconnected,
+    DragStatus, EnvKind, Environment, Hardware, InputPermission, InputStatus, KeyProbeStatus, Link,
+    LocalNetwork, ModuleId, ModuleInfo, ModuleState, MonitorView, NetworkStatus, OutputWatch,
+    PairingStatus, PathState, PeerStatus, PowerEvent, Reply, Resources, ScreenRect, SetupInfo,
+    TunnelId, TxnEvent, UiCommand, UpdateStatus,
 };
 use tandemd::ipc::{IpcClient, IpcError};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -37,6 +37,30 @@ use crate::tunnels::{
 /// How often to retry if there is no agent. Short: the window has to
 /// recover on its own as soon as `tandemd` starts.
 pub const RETRY_EVERY: Duration = Duration::from_secs(2);
+
+/// How long a connected scene is kept after the local channel with `tandemd` drops (the agent
+/// restarting, a socket hiccup, the machine waking up) before showing it as unavailable (T-371).
+pub const LOCAL_GRACE: Duration = Duration::from_secs(6);
+
+/// The first retry after losing the local channel; each next one doubles, up to [`RETRY_EVERY`].
+pub const FIRST_RETRY: Duration = Duration::from_millis(100);
+
+const REFRESHING: &str = "reconnecting to tandemd to refresh the state";
+
+/// The wait before attempt number `attempt` (0 is the first) after losing the local channel.
+pub fn backoff(attempt: u32) -> Duration {
+    FIRST_RETRY
+        .saturating_mul(1u32.checked_shl(attempt.min(16)).unwrap_or(u32::MAX))
+        .min(RETRY_EVERY)
+}
+
+/// While the window shows a connected scene (`shown`) and the channel has been down for less
+/// than [`LOCAL_GRACE`], the scene is kept and the next attempt comes after this wait; `None`:
+/// show it as unavailable.
+pub fn hold_for(shown: bool, down: Duration, attempt: u32) -> Option<Duration> {
+    let left = LOCAL_GRACE.checked_sub(down).filter(|l| !l.is_zero())?;
+    shown.then(|| backoff(attempt).min(left))
+}
 
 /// Everything the scene needs to draw itself.
 // A single connected scene alive at a time: one more box is not worth it.
@@ -76,8 +100,10 @@ pub enum PeerView {
     Unpaired,
     Paired {
         name: String,
-        /// `None` if no link sees the other agent.
+        /// `None` if no link sees the other agent (raw: it blinks on every blip).
         link: Option<LinkView>,
+        /// What to show of the link: smoothed by the agent (T-371).
+        connection: ConnectionView,
     },
 }
 
@@ -223,9 +249,67 @@ impl From<PeerStatus> for PeerView {
     fn from(p: PeerStatus) -> Self {
         match p {
             PeerStatus::Unpaired => PeerView::Unpaired,
-            PeerStatus::Paired { name, link } => PeerView::Paired {
+            PeerStatus::Paired {
+                name,
+                link,
+                connection,
+            } => PeerView::Paired {
                 name,
                 link: link.map(Into::into),
+                connection: connection.into(),
+            },
+        }
+    }
+}
+
+/// [`Connection`] as JSON for the frontend: what the window and the tray say of the link (T-371).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConnectionView {
+    Connected {
+        link: LinkView,
+    },
+    Degraded {
+        link: LinkView,
+        /// `wifi_only` or `unstable`.
+        why: &'static str,
+    },
+    Reconnecting,
+    Disconnected {
+        /// `no_path` or `peer_off`.
+        why: &'static str,
+        /// Seconds without any path (`no_path`).
+        secs: Option<u32>,
+        /// What the peer watch said when it considered the other off (`peer_off`).
+        reason: Option<String>,
+    },
+}
+
+impl From<Connection> for ConnectionView {
+    fn from(c: Connection) -> Self {
+        match c {
+            Connection::Connected { link } => ConnectionView::Connected { link: link.into() },
+            Connection::Degraded { link, why } => ConnectionView::Degraded {
+                link: link.into(),
+                why: match why {
+                    Degraded::WifiOnly => "wifi_only",
+                    Degraded::Unstable => "unstable",
+                },
+            },
+            Connection::Reconnecting => ConnectionView::Reconnecting,
+            Connection::Disconnected {
+                why: Disconnected::NoPath { secs },
+            } => ConnectionView::Disconnected {
+                why: "no_path",
+                secs: Some(secs),
+                reason: None,
+            },
+            Connection::Disconnected {
+                why: Disconnected::PeerOff { reason },
+            } => ConnectionView::Disconnected {
+                why: "peer_off",
+                secs: None,
+                reason,
             },
         }
     }
@@ -1195,6 +1279,7 @@ pub struct Handle {
     actions: mpsc::Sender<Pending>,
     snapshot: watch::Receiver<Snapshot>,
     retry: Arc<Notify>,
+    refresh: Arc<Notify>,
 }
 
 impl Handle {
@@ -1225,6 +1310,13 @@ impl Handle {
     pub fn retry_now(&self) {
         self.retry.notify_one();
     }
+
+    /// Reconnects at once and asks for everything again, keeping what is shown meanwhile:
+    /// after the machine wakes up the connection may be alive but what it showed is old.
+    pub fn refresh(&self) {
+        self.refresh.notify_one();
+        self.retry.notify_one();
+    }
 }
 
 /// A session that cannot start (for example, not knowing where the agent listens):
@@ -1236,6 +1328,7 @@ pub fn unavailable(endpoint: Option<String>, reason: String) -> Handle {
         actions,
         snapshot,
         retry: Arc::new(Notify::new()),
+        refresh: Arc::new(Notify::new()),
     }
 }
 
@@ -1257,10 +1350,12 @@ where
     let (actions_tx, actions) = mpsc::channel(16);
     let (snapshot_tx, snapshot) = watch::channel(Snapshot::Connecting);
     let retry = Arc::new(Notify::new());
+    let refresh = Arc::new(Notify::new());
     let handle = Handle {
         actions: actions_tx,
         snapshot,
         retry: retry.clone(),
+        refresh: refresh.clone(),
     };
     let runner = Runner {
         endpoint,
@@ -1268,6 +1363,7 @@ where
         snapshot: snapshot_tx,
         actions,
         retry,
+        refresh,
         watchers: 0,
         cursor_watchers: 0,
         watch_network: false,
@@ -1282,6 +1378,8 @@ struct Runner {
     snapshot: watch::Sender<Snapshot>,
     actions: mpsc::Receiver<Pending>,
     retry: Arc<Notify>,
+    /// Drops the connection to open a fresh one (on wake), without showing it as lost.
+    refresh: Arc<Notify>,
     /// How many windows ask for live resources (the main one and the tray share this
     /// session): while there is any, each new connection requests them again.
     watchers: u32,
@@ -1329,6 +1427,10 @@ impl Runner {
         F: Future<Output = Result<IpcClient<S>, IpcError>>,
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        // Since when the local channel is lost and how many attempts went by: while the window
+        // still shows a connected scene it is kept for `LOCAL_GRACE` (T-371).
+        let mut lost_at: Option<tokio::time::Instant> = None;
+        let mut attempt = 0u32;
         loop {
             let reason = match self.open(connect()).await {
                 Ok(Opened {
@@ -1344,6 +1446,8 @@ impl Runner {
                     tunnels,
                 }) => {
                     let agent = client.agent();
+                    lost_at = None;
+                    attempt = 0;
                     self.sink.update(&update);
                     self.sink.tunnels(&tunnels::projects_of(tunnels));
                     self.publish(Snapshot::Connected {
@@ -1363,11 +1467,21 @@ impl Runner {
                 }
                 Err(reason) => reason,
             };
-            self.publish(Snapshot::Unavailable {
-                endpoint: self.endpoint.clone(),
-                reason: reason.clone(),
-            });
-            if !self.wait_retry(&reason).await {
+            let now = tokio::time::Instant::now();
+            let since = *lost_at.get_or_insert(now);
+            let shown = matches!(*self.snapshot.borrow(), Snapshot::Connected { .. });
+            let wait = match hold_for(shown, now - since, attempt) {
+                Some(wait) => wait,
+                None => {
+                    self.publish(Snapshot::Unavailable {
+                        endpoint: self.endpoint.clone(),
+                        reason: reason.clone(),
+                    });
+                    RETRY_EVERY
+                }
+            };
+            attempt = attempt.saturating_add(1);
+            if !self.wait_retry(&reason, wait).await {
                 return;
             }
         }
@@ -1516,6 +1630,7 @@ impl Runner {
                     p.answer(ActionResult::Unavailable { reason: lost.clone() });
                     return Ended::Lost(lost);
                 }
+                () = self.refresh.notified() => return Ended::Lost(REFRESHING.into()),
                 event = client.next_event() => match event {
                     Ok(Some(event)) => self.on_event(event),
                     Ok(None) => return Ended::Lost(CLOSED.into()),
@@ -1714,8 +1829,8 @@ impl Runner {
 
     /// Waits until the next attempt; meanwhile, requests are answered without an agent.
     /// `false` if there is no one left to serve.
-    async fn wait_retry(&mut self, reason: &str) -> bool {
-        let wait = tokio::time::sleep(RETRY_EVERY);
+    async fn wait_retry(&mut self, reason: &str, wait: Duration) -> bool {
+        let wait = tokio::time::sleep(wait);
         tokio::pin!(wait);
         loop {
             tokio::select! {
@@ -2106,13 +2221,14 @@ mac = "aa:bb:cc:dd:ee:ff"
         let (handle, rec) = session(&slot);
         rec.until(|s, _| connected(s)).await;
 
-        a.agent.set_peer_status(PeerStatus::Paired {
-            name: "PC".into(),
-            link: Some(Link::Ethernet),
-        });
+        a.agent
+            .set_peer_status(PeerStatus::paired("PC", Some(Link::Ethernet)));
         let want = PeerView::Paired {
             name: "PC".into(),
             link: Some(LinkView::Ethernet),
+            connection: ConnectionView::Connected {
+                link: LinkView::Ethernet,
+            },
         };
         rec.until(|snaps, _| {
             matches!(snaps.last(), Some(Snapshot::Connected { peer, .. }) if *peer == want)
@@ -2260,6 +2376,90 @@ mac = "aa:bb:cc:dd:ee:ff"
         let b = agent_in(dir.path());
         *slot.lock().unwrap() = Some(b.connector.clone());
         rec.until(|s, _| connected(s)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_restart_within_the_grace_never_shows_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent_in(dir.path());
+        let slot = Arc::new(Mutex::new(Some(a.connector.clone())));
+        let (_handle, rec) = session(&slot);
+        rec.until(|s, _| connected(s)).await;
+        let before = rec.snapshots.lock().unwrap().len();
+
+        *slot.lock().unwrap() = None;
+        a.stop.send(()).unwrap();
+        a.task.await.unwrap().unwrap();
+        tokio::time::sleep(LOCAL_GRACE / 2).await;
+        let b = agent_in(dir.path());
+        *slot.lock().unwrap() = Some(b.connector.clone());
+        // It comes back with a new connection (a fresh scene), without having said "no agent".
+        rec.until(|s, _| s.len() > before && connected(s)).await;
+        assert!(
+            !rec.snapshots.lock().unwrap()[before..]
+                .iter()
+                .any(|s| matches!(s, Snapshot::Unavailable { .. }))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_loss_shows_unavailable_after_the_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent_in(dir.path());
+        let slot = Arc::new(Mutex::new(Some(a.connector.clone())));
+        let (_handle, rec) = session(&slot);
+        rec.until(|s, _| connected(s)).await;
+        *slot.lock().unwrap() = None;
+        a.stop.send(()).unwrap();
+        a.task.await.unwrap().unwrap();
+        let lost = tokio::time::Instant::now();
+        rec.until(|s, _| is_unavailable(s)).await;
+        let after = lost.elapsed();
+        assert!(after >= LOCAL_GRACE, "{after:?}");
+        assert!(after < LOCAL_GRACE + RETRY_EVERY, "{after:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_reconnects_keeping_the_scene() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent_in(dir.path());
+        let slot = Arc::new(Mutex::new(Some(a.connector.clone())));
+        let (handle, rec) = session(&slot);
+        rec.until(|s, _| connected(s)).await;
+        let before = rec.snapshots.lock().unwrap().len();
+        handle.refresh();
+        rec.until(|s, _| s.len() > before && connected(s)).await;
+        assert!(
+            !rec.snapshots.lock().unwrap()[before..]
+                .iter()
+                .any(|s| !matches!(s, Snapshot::Connected { .. }))
+        );
+    }
+
+    #[test]
+    fn backoff_doubles_up_to_the_usual_retry() {
+        assert_eq!(backoff(0), FIRST_RETRY);
+        assert_eq!(backoff(1), FIRST_RETRY * 2);
+        assert_eq!(backoff(3), FIRST_RETRY * 8);
+        assert_eq!(backoff(10), RETRY_EVERY);
+        assert_eq!(backoff(u32::MAX), RETRY_EVERY);
+    }
+
+    proptest::proptest! {
+        /// The scene is only held while it was connected and within the grace, and the wait
+        /// never goes past the grace.
+        #[test]
+        fn hold_never_outlasts_the_grace(shown: bool, down_ms in 0u64..20_000, attempt in 0u32..40) {
+            let down = Duration::from_millis(down_ms);
+            match hold_for(shown, down, attempt) {
+                Some(wait) => {
+                    proptest::prop_assert!(shown && down < LOCAL_GRACE);
+                    proptest::prop_assert!(down + wait <= LOCAL_GRACE);
+                    proptest::prop_assert!(!wait.is_zero());
+                }
+                None => proptest::prop_assert!(!shown || down >= LOCAL_GRACE),
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -2573,12 +2773,38 @@ mac = "aa:bb:cc:dd:ee:ff"
             serde_json::json!({ "kind": "offered" })
         );
         assert_eq!(
-            serde_json::to_value(PeerView::from(PeerStatus::Paired {
-                name: "PC".into(),
-                link: Some(Link::Usb4),
-            }))
-            .unwrap(),
-            serde_json::json!({ "kind": "paired", "name": "PC", "link": "usb4" })
+            serde_json::to_value(PeerView::from(PeerStatus::paired("PC", Some(Link::Usb4))))
+                .unwrap(),
+            serde_json::json!({
+                "kind": "paired", "name": "PC", "link": "usb4",
+                "connection": { "kind": "connected", "link": "usb4" }
+            })
+        );
+        let view = |c| serde_json::to_value(ConnectionView::from(c)).unwrap();
+        assert_eq!(
+            view(Connection::Degraded {
+                link: Link::Wifi,
+                why: Degraded::WifiOnly
+            }),
+            serde_json::json!({ "kind": "degraded", "link": "wifi", "why": "wifi_only" })
+        );
+        assert_eq!(
+            view(Connection::Reconnecting),
+            serde_json::json!({ "kind": "reconnecting" })
+        );
+        assert_eq!(
+            view(Connection::Disconnected {
+                why: Disconnected::PeerOff {
+                    reason: Some("asleep".into())
+                }
+            }),
+            serde_json::json!({ "kind": "disconnected", "why": "peer_off", "secs": null, "reason": "asleep" })
+        );
+        assert_eq!(
+            view(Connection::Disconnected {
+                why: Disconnected::NoPath { secs: 11 }
+            }),
+            serde_json::json!({ "kind": "disconnected", "why": "no_path", "secs": 11, "reason": null })
         );
         let n = Notice::Txn {
             event: TxnView::Started {
@@ -3041,6 +3267,7 @@ mac = "aa:bb:cc:dd:ee:ff"
             snapshot,
             actions,
             retry: Arc::new(Notify::new()),
+            refresh: Arc::new(Notify::new()),
             watchers: 0,
             cursor_watchers: 0,
             watch_network: false,

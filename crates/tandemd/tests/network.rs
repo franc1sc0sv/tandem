@@ -225,15 +225,29 @@ async fn start_opts(
 }
 
 fn paired(name: &str, link: Option<Link>) -> PeerStatus {
-    PeerStatus::Paired {
-        name: name.into(),
-        link,
+    PeerStatus::paired(name, link)
+}
+
+/// Whom and over which link, without the smoothed connection (it depends on the timing; it has
+/// its own tests in `tandemd::connection`).
+fn raw(s: &PeerStatus) -> Option<(String, Option<Link>)> {
+    match s {
+        PeerStatus::Unpaired => None,
+        PeerStatus::Paired { name, link, .. } => Some((name.clone(), *link)),
+    }
+}
+
+fn raw_reply(r: Reply) -> Option<(String, Option<Link>)> {
+    match r {
+        Reply::Peer(p) => raw(&p),
+        other => panic!("a peer reply was expected, got {other:?}"),
     }
 }
 
 async fn until_peer(agent: &Agent, want: PeerStatus) {
     let mut rx = agent.subscribe_peer();
-    within(rx.wait_for(|s| *s == want)).await.unwrap();
+    let want = raw(&want);
+    within(rx.wait_for(|s| raw(s) == want)).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -258,8 +272,8 @@ async fn paired_agents_find_each_other_and_shut_down_the_pc() {
     until_peer(&mac.agent, paired("B", Some(Link::Usb4))).await;
     until_peer(&pc.agent, paired("A", Some(Link::Usb4))).await;
     assert_eq!(
-        mac.ui.request(UiCommand::GetPeer).await.unwrap(),
-        Reply::Peer(paired("B", Some(Link::Usb4)))
+        raw_reply(mac.ui.request(UiCommand::GetPeer).await.unwrap()),
+        raw(&paired("B", Some(Link::Usb4)))
     );
 
     // The Mac sees the PC appear and considers it on (peer_watch), and vice versa.
@@ -371,8 +385,8 @@ async fn works_over(from: &mut Running, to: &Running, to_machine: Machine, link:
     let name = to_machine.to_string();
     until_peer(&from.agent, paired(&name, Some(link))).await;
     assert_eq!(
-        from.ui.request(UiCommand::GetPeer).await.unwrap(),
-        Reply::Peer(paired(&name, Some(link)))
+        raw_reply(from.ui.request(UiCommand::GetPeer).await.unwrap()),
+        raw(&paired(&name, Some(link)))
     );
     let pong = from.ui.request(UiCommand::PingPeer).await.unwrap();
     assert!(
@@ -462,7 +476,7 @@ async fn when_both_dial_the_link_stays_up_without_flapping() {
             "the peer status changed: {:?}",
             *rx.borrow()
         );
-        assert_eq!(*rx.borrow(), paired(name, Some(Link::Usb4)));
+        assert_eq!(raw(&rx.borrow()), raw(&paired(name, Some(Link::Usb4))));
     }
     pc.stop().await;
     mac.stop().await;
@@ -539,7 +553,7 @@ async fn power_on_waits_for_the_pc_agent() {
         .await;
         r.map(|r| (r, mac_port, pc_port))
     });
-    assert_eq!(mac.agent.peer_status(), paired("B", None));
+    assert_eq!(raw(&mac.agent.peer_status()), raw(&paired("B", None)));
     let reply = mac
         .ui
         .request(UiCommand::SetPower {

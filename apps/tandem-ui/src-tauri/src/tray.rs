@@ -4,7 +4,7 @@
 //!
 //! Everything is pure over the [`Snapshot`] to test it without Tauri; `app` only draws it.
 
-use crate::session::{PeerView, Snapshot};
+use crate::session::{ConnectionView, LinkView, PeerView, Snapshot};
 
 /// What the icon menu shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,13 +41,22 @@ impl MenuView {
                     format!("{name} off")
                 };
                 let mut status = power.clone();
-                if *peer == PeerView::Unpaired {
-                    status.push_str(" · no paired peer");
+                let mut tooltip = format!("Tandem · {power}");
+                match peer {
+                    PeerView::Unpaired => status.push_str(" · no paired peer"),
+                    // The same status as the window (T-371): a blip is held by the agent, and
+                    // only a real loss reads as disconnected.
+                    PeerView::Paired { connection, .. } if state.is_on(other) => {
+                        if let Some(link) = link_words(connection) {
+                            status.push_str(" · ");
+                            status.push_str(&link);
+                            tooltip.push_str(" · ");
+                            tooltip.push_str(&link);
+                        }
+                    }
+                    PeerView::Paired { .. } => {}
                 }
-                MenuView {
-                    tooltip: format!("Tandem · {power}"),
-                    status,
-                }
+                MenuView { tooltip, status }
             }
             Snapshot::Connecting => MenuView {
                 tooltip: "Tandem · connecting…".into(),
@@ -58,6 +67,22 @@ impl MenuView {
                 status: "No agent".into(),
             },
         }
+    }
+}
+
+/// How the menu words the link with the other machine; `None` if there is nothing to add.
+fn link_words(c: &ConnectionView) -> Option<String> {
+    let name = |l: &LinkView| match l {
+        LinkView::Usb4 => "USB4",
+        LinkView::Ethernet => "Ethernet",
+        LinkView::Wifi => "Wi-Fi",
+    };
+    match c {
+        ConnectionView::Connected { link } | ConnectionView::Degraded { link, .. } => {
+            Some(name(link).to_string())
+        }
+        ConnectionView::Reconnecting => Some("reconnecting…".into()),
+        ConnectionView::Disconnected { .. } => Some("disconnected".into()),
     }
 }
 
@@ -107,9 +132,14 @@ mod tests {
     use Machine::{A, B};
 
     fn paired() -> PeerView {
+        over(ConnectionView::Reconnecting)
+    }
+
+    fn over(connection: ConnectionView) -> PeerView {
         PeerView::Paired {
             name: "PC".into(),
             link: None,
+            connection,
         }
     }
 
@@ -146,9 +176,32 @@ mod tests {
     fn the_menu_says_how_the_other_machine_is() {
         let mut on = State::initial(A);
         on.on.b = true;
-        let v = MenuView::of(&connected(A, on, paired()));
-        assert_eq!(v.tooltip, "Tandem · PC on");
-        assert_eq!(v.status, "PC on");
+        let v = MenuView::of(&connected(A, on.clone(), paired()));
+        assert_eq!(v.tooltip, "Tandem · PC on · reconnecting…");
+        assert_eq!(v.status, "PC on · reconnecting…");
+        let usb = ConnectionView::Connected {
+            link: LinkView::Usb4,
+        };
+        let v = MenuView::of(&connected(A, on.clone(), over(usb)));
+        assert_eq!(v.status, "PC on · USB4");
+        // A held blip reads like the path it holds, never as disconnected (T-371).
+        let held = ConnectionView::Degraded {
+            link: LinkView::Usb4,
+            why: "unstable",
+        };
+        assert_eq!(
+            MenuView::of(&connected(A, on.clone(), over(held))).status,
+            "PC on · USB4"
+        );
+        let lost = ConnectionView::Disconnected {
+            why: "no_path",
+            secs: Some(12),
+            reason: None,
+        };
+        assert_eq!(
+            MenuView::of(&connected(A, on, over(lost))).status,
+            "PC on · disconnected"
+        );
 
         let off = MenuView::of(&connected(A, State::initial(A), paired()));
         assert_eq!(off.status, "PC off");

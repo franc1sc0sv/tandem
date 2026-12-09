@@ -573,10 +573,7 @@ impl Shared {
         {
             agent.adopt_side(side);
         }
-        agent.set_peer_status(PeerStatus::Paired {
-            name: name.clone(),
-            link: None,
-        });
+        agent.set_peer_link(name.clone(), None);
         let discovery = if self.opts.mdns {
             match MdnsDiscovery::start(
                 &self.identity.public_key(),
@@ -625,6 +622,8 @@ impl Shared {
             )),
             // Both watch the other: either can be left alone (DESIGN §3.7).
             tokio::spawn(crate::peer_watch::watch(agent.clone(), reachable)),
+            // What the UI shows of the link, between its changes (T-371).
+            tokio::spawn(crate::connection::run(agent.clone())),
         ]
         .into_iter()
         .chain(offers.map(|(feed, keep)| {
@@ -1043,10 +1042,7 @@ async fn supervise(
                 *r = up;
                 changed
             });
-            agent.set_peer_status(PeerStatus::Paired {
-                name: name.clone(),
-                link: active.map(link_of),
-            });
+            agent.set_peer_link(name.clone(), active.map(link_of));
             tokio::select! {
                 changed = changed(&mut links) => {
                     if changed.is_err() {

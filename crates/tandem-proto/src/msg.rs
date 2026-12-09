@@ -1117,9 +1117,64 @@ pub enum PeerStatus {
     Paired {
         /// The name it was saved with in trust.
         name: String,
-        /// The link requests go over; `None` if none sees the other agent.
+        /// The link requests go over; `None` if none sees the other agent. It is the raw
+        /// view: it goes `None` on any blip of the link manager.
         link: Option<Link>,
+        /// What the UI shows (T-371): the same, smoothed so a blip never reads as disconnected.
+        connection: Connection,
     },
+}
+
+impl PeerStatus {
+    /// Paired, with the connection that follows from `link` alone (no history): `Connected`
+    /// with a cable, `Degraded` over Wi-Fi alone and `Reconnecting` without a link. For whoever
+    /// has no tracker (tests, tools).
+    pub fn paired(name: impl Into<String>, link: Option<Link>) -> Self {
+        PeerStatus::Paired {
+            name: name.into(),
+            link,
+            connection: match link {
+                Some(Link::Wifi) => Connection::Degraded {
+                    link: Link::Wifi,
+                    why: Degraded::WifiOnly,
+                },
+                Some(link) => Connection::Connected { link },
+                None => Connection::Reconnecting,
+            },
+        }
+    }
+}
+
+/// The single connection status the UI shows (T-371), worked out in the agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Connection {
+    /// Some path carries the input normally.
+    Connected { link: Link },
+    /// It works, but worse than it could: shown subtly, never as disconnected.
+    Degraded { link: Link, why: Degraded },
+    /// No path right now, for less than the threshold to call it lost.
+    Reconnecting,
+    /// Really lost: no path for long, or the other machine is off or asleep.
+    Disconnected { why: Disconnected },
+}
+
+/// Why a connection that works is shown as degraded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Degraded {
+    /// The only path is Wi-Fi.
+    WifiOnly,
+    /// The path just failed for a moment (or its pings are late) and it is being held.
+    Unstable,
+}
+
+/// Why the other machine is shown as disconnected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Disconnected {
+    /// No path answered for `secs` seconds.
+    NoPath { secs: u32 },
+    /// The other machine is off: turned off from Tandem or considered off by the peer watch
+    /// (`reason` is the one it gave, for example that it stopped answering and may be asleep).
+    PeerOff { reason: Option<String> },
 }
 
 /// The links between the two machines, from highest to lowest priority (DESIGN §6).
@@ -2190,7 +2245,28 @@ pub(crate) mod samples {
             AgentToUi::Peer(PeerStatus::Paired {
                 name: "PC".into(),
                 link: None,
+                connection: Connection::Disconnected {
+                    why: Disconnected::PeerOff {
+                        reason: Some("asleep".into()),
+                    },
+                },
             }),
+            AgentToUi::Peer(PeerStatus::Paired {
+                name: "PC".into(),
+                link: None,
+                connection: Connection::Disconnected {
+                    why: Disconnected::NoPath { secs: 12 },
+                },
+            }),
+            AgentToUi::Peer(PeerStatus::Paired {
+                name: "PC".into(),
+                link: None,
+                connection: Connection::Degraded {
+                    link: Link::Usb4,
+                    why: Degraded::Unstable,
+                },
+            }),
+            AgentToUi::Peer(PeerStatus::paired("PC", None)),
             AgentToUi::State(state()),
             AgentToUi::Power(PowerEvent::PeerLost {
                 machine: Machine::B,
@@ -2422,12 +2498,11 @@ pub(crate) mod samples {
                 bytes_per_sec: 51_250_000,
             },
         });
-        v.extend(links().into_iter().map(|link| {
-            AgentToUi::Peer(PeerStatus::Paired {
-                name: "Mac".into(),
-                link: Some(link),
-            })
-        }));
+        v.extend(
+            links()
+                .into_iter()
+                .map(|link| AgentToUi::Peer(PeerStatus::paired("Mac", Some(link)))),
+        );
         v.push(AgentToUi::Update(UpdateStatus::default()));
         v.push(AgentToUi::Reply {
             id: 14,

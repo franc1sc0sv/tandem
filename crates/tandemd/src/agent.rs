@@ -89,6 +89,8 @@ pub struct Agent {
     power: broadcast::Sender<PowerEvent>,
     /// Whom it is paired with and over which link it sees them; updated by the network.
     peer_status: watch::Sender<PeerStatus>,
+    /// Smooths the link into what the UI shows (T-371).
+    connection: crate::connection::Feed,
     /// How pairing is going; updated by the network.
     pairing_status: watch::Sender<PairingStatus>,
     pairing: Mutex<Option<Arc<dyn PairingControl>>>,
@@ -410,6 +412,7 @@ impl Agent {
             power: broadcast::channel(POWER_EVENT_BUFFER).0,
             // Until the network says otherwise, the agent works alone.
             peer_status: watch::Sender::new(PeerStatus::Unpaired),
+            connection: crate::connection::Feed::default(),
             pairing_status: watch::Sender::new(PairingStatus::Idle),
             pairing: Mutex::new(None),
             input_status: watch::Sender::new(input),
@@ -1140,6 +1143,25 @@ impl Agent {
         self.peer_status.subscribe()
     }
 
+    /// The paired peer seen over `link` (the link manager's active one, `None` if none sees
+    /// it): the UI receives it smoothed by [`crate::connection`].
+    pub fn set_peer_link(&self, name: String, link: Option<tandem_proto::Link>) {
+        let peer_on = self.state().is_on(self.machine().other());
+        self.set_peer_status(self.connection.status(name, link, peer_on));
+    }
+
+    /// Works out the connection again with the last link (a deadline passed, or the power
+    /// state changed).
+    pub fn refresh_connection(&self) {
+        if let PeerStatus::Paired { name, link, .. } = self.peer_status() {
+            self.set_peer_link(name, link);
+        }
+    }
+
+    pub fn connection_feed(&self) -> &crate::connection::Feed {
+        &self.connection
+    }
+
     pub fn set_peer_status(&self, status: PeerStatus) {
         self.peer_status.send_if_modified(|s| {
             let changed = *s != status;
@@ -1674,10 +1696,7 @@ pub(crate) mod tests {
             Reply::Peer(PeerStatus::Unpaired)
         );
         let mut rx = a.subscribe_peer();
-        let paired = PeerStatus::Paired {
-            name: "PC".into(),
-            link: None,
-        };
+        let paired = PeerStatus::paired("PC", None);
         a.set_peer_status(paired.clone());
         assert!(rx.has_changed().unwrap());
         assert_eq!(*rx.borrow_and_update(), paired);
