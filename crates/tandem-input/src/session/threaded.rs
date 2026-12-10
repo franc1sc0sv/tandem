@@ -24,6 +24,8 @@ use crate::event::InputEvent;
 
 /// How often the injection thread reports its numbers.
 const REPORT_EVERY: Duration = Duration::from_secs(5);
+/// How often an idle injection thread calls [`Injector::tick`].
+pub const TICK_EVERY: Duration = Duration::from_secs(1);
 
 /// What the thread has to do, in order.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -31,6 +33,8 @@ pub enum Job {
     Inject(InputEvent),
     Refresh,
     Focus(bool),
+    /// [`Injector::tick`]: only the thread itself makes it, when idle.
+    Tick,
 }
 
 /// The mailbox: what is waiting, already coalesced.
@@ -165,6 +169,7 @@ fn run<I: Injector>(mut inner: I, shared: &Shared, pulse: &tandem_core::stall::P
     raise_priority();
     let mut wait = Histogram::new();
     let mut report_at = Instant::now() + REPORT_EVERY;
+    let mut tick_at = Instant::now() + TICK_EVERY;
     loop {
         let (job, queued) = {
             let mut st = shared.lock();
@@ -175,9 +180,17 @@ fn run<I: Injector>(mut inner: I, shared: &Shared, pulse: &tandem_core::stall::P
                 if st.closing {
                     return;
                 }
+                let now = Instant::now();
+                if now >= tick_at {
+                    tick_at = now + TICK_EVERY;
+                    break (Job::Tick, now);
+                }
+                let wait_for = tick_at
+                    .saturating_duration_since(now)
+                    .min(report_at.saturating_duration_since(now));
                 st = shared
                     .ready
-                    .wait_timeout(st, REPORT_EVERY)
+                    .wait_timeout(st, wait_for)
                     .map(|(g, _)| g)
                     .unwrap_or_else(|e| e.into_inner().0);
                 if Instant::now() >= report_at {
@@ -193,6 +206,7 @@ fn run<I: Injector>(mut inner: I, shared: &Shared, pulse: &tandem_core::stall::P
                 .map_err(|e| (Some(event), e.to_string())),
             Job::Refresh => inner.refresh().map_err(|e| (None, e.to_string())),
             Job::Focus(here) => inner.set_focus(here).map_err(|e| (None, e.to_string())),
+            Job::Tick => inner.tick().map_err(|e| (None, e.to_string())),
         };
         drop(busy);
         let now = Instant::now();
@@ -332,6 +346,29 @@ mod tests {
             let _ = self.tx.send(Job::Focus(here));
             Ok(())
         }
+    }
+
+    struct Ticks(mpsc::Sender<Job>);
+
+    impl Injector for Ticks {
+        type Error = Infallible;
+        fn inject(&mut self, _: &InputEvent) -> Result<(), Infallible> {
+            Ok(())
+        }
+        fn tick(&mut self) -> Result<(), Infallible> {
+            let _ = self.0.send(Job::Tick);
+            Ok(())
+        }
+    }
+
+    /// T-372: the cursor watchdog needs the thread to wake up with nothing to inject.
+    #[test]
+    fn an_idle_thread_ticks() {
+        let (tx, rx) = mpsc::channel();
+        let _inj = ThreadedInjector::spawn(Ticks(tx), "test-ticks").unwrap();
+        let limit = TICK_EVERY * 5;
+        assert_eq!(rx.recv_timeout(limit), Ok(Job::Tick));
+        assert_eq!(rx.recv_timeout(limit), Ok(Job::Tick));
     }
 
     /// The bug: with a slow injection (1 ms per `SendInput`) and 1000 movements a second, a

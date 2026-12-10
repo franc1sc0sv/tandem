@@ -110,6 +110,53 @@ impl Episodes {
     }
 }
 
+/// How long a logged pause (or resume) keeps the next ones quiet (T-372).
+pub const LOG_EVERY: Duration = Duration::from_secs(30);
+
+/// Rate limit of one kind of line: at most one per [`LOG_EVERY`], counting the quiet ones.
+#[derive(Debug, Default)]
+struct Gate {
+    last: Option<Instant>,
+    quiet: u64,
+}
+
+impl Gate {
+    fn pass(&mut self, now: Instant) -> Option<u64> {
+        if self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) < LOG_EVERY)
+        {
+            self.quiet += 1;
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.quiet))
+    }
+}
+
+/// Which episode starts and ends get a log line. On the real PC (T-372) an elevated window
+/// made every other event fail: each failure started an episode and the next success ended
+/// it, 3,882 pairs of lines in two minutes. Now each kind of line comes at most once per
+/// [`LOG_EVERY`] and says how many it kept quiet.
+#[derive(Debug, Default)]
+pub struct LogGate {
+    pause: Gate,
+    resume: Gate,
+}
+
+impl LogGate {
+    /// A pause starts at `now`: `Some(quiet)` to log it, with the pauses not logged since the
+    /// last line.
+    pub fn pause(&mut self, now: Instant) -> Option<u64> {
+        self.pause.pass(now)
+    }
+
+    /// The same for a resume.
+    pub fn resume(&mut self, now: Instant) -> Option<u64> {
+        self.resume.pass(now)
+    }
+}
+
 /// What the UI is told while an episode lasts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Blocked {
@@ -249,6 +296,54 @@ pub(crate) mod tests {
         assert_eq!(eps.failure(t0 + REPROBE_EVERY, &probe), Verdict::Other);
         assert!(!eps.is_active());
         assert_eq!(blocked(), None);
+    }
+
+    #[test]
+    fn a_flapping_episode_logs_once_per_kind_per_period() {
+        let mut gate = LogGate::default();
+        let t0 = Instant::now();
+        let (mut pauses, mut resumes) = (0, 0);
+        // The real storm: a pause and a resume every few milliseconds for two minutes.
+        for i in 0..4000u64 {
+            let t = t0 + Duration::from_millis(i * 30);
+            pauses += u64::from(gate.pause(t).is_some());
+            resumes += u64::from(gate.resume(t + Duration::from_millis(1)).is_some());
+        }
+        // 120 s: one line of each kind per 30 s.
+        assert_eq!(pauses, 4);
+        assert_eq!(resumes, 4);
+    }
+
+    #[test]
+    fn the_next_line_counts_the_quiet_ones() {
+        let mut gate = LogGate::default();
+        let t0 = Instant::now();
+        assert_eq!(gate.pause(t0), Some(0));
+        assert_eq!(gate.pause(t0 + Duration::from_secs(1)), None);
+        assert_eq!(gate.pause(t0 + Duration::from_secs(2)), None);
+        // A resume is its own kind.
+        assert_eq!(gate.resume(t0 + Duration::from_secs(2)), Some(0));
+        assert_eq!(gate.pause(t0 + LOG_EVERY), Some(2));
+        assert_eq!(gate.pause(t0 + LOG_EVERY * 3), Some(0));
+    }
+
+    proptest::proptest! {
+        /// Whatever the timing, two logged lines of a kind are at least the period apart.
+        #[test]
+        fn logged_lines_are_spaced(steps in proptest::collection::vec(0u64..40_000, 1..200)) {
+            let mut gate = LogGate::default();
+            let mut t = Instant::now();
+            let mut last: Option<Instant> = None;
+            for ms in steps {
+                t += Duration::from_millis(ms);
+                if gate.pause(t).is_some() {
+                    if let Some(l) = last {
+                        proptest::prop_assert!(t.duration_since(l) >= LOG_EVERY);
+                    }
+                    last = Some(t);
+                }
+            }
+        }
     }
 
     #[test]

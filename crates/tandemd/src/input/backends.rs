@@ -49,6 +49,10 @@ impl<I: Injector> Injector for Stringly<I> {
     fn set_focus(&mut self, here: bool) -> Result<(), String> {
         self.0.set_focus(here).map_err(|e| e.to_string())
     }
+
+    fn tick(&mut self) -> Result<(), String> {
+        self.0.tick().map_err(|e| e.to_string())
+    }
 }
 
 impl<C: Clipboard> Clipboard for Stringly<C> {
@@ -118,6 +122,10 @@ impl Injector for DynInjector {
 
     fn set_focus(&mut self, here: bool) -> Result<(), String> {
         self.0.set_focus(here)
+    }
+
+    fn tick(&mut self) -> Result<(), String> {
+        self.0.tick()
     }
 }
 
@@ -499,11 +507,17 @@ mod platform {
     /// `SendInput` through the secure desktop helper when the service is up (UAC prompts,
     /// sign-in screen, elevated windows; T-027), locally otherwise.
     pub fn injector() -> Result<DynInjector, String> {
-        use crate::secure::routed::RoutedSink;
-        use crate::secure::windows::PipeConnector;
+        use crate::secure::routed::{FallbackConnector, RoutedSink};
+        use crate::secure::windows::{PipeConnector, UserPipeConnector};
 
         let sink = SendInputSink::new().map_err(|e| e.to_string())?;
-        let routed = RoutedSink::new(sink, Box::new(PipeConnector::new()))
+        // Unelevated (the per-user install), the elevated pipe refuses the agent: the user
+        // pipe still reaches elevated windows (T-372).
+        let connector = FallbackConnector::new(
+            Box::new(PipeConnector::new()),
+            Box::new(UserPipeConnector::new()),
+        );
+        let routed = RoutedSink::new(sink, Box::new(connector))
             .with_foreground(Box::new(crate::secure::windows::WinForeground));
         Emulator::new(routed)
             .map(DynInjector::new)

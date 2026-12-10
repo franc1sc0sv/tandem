@@ -4,7 +4,7 @@
 //!
 //! Everything is pure over the [`Snapshot`] to test it without Tauri; `app` only draws it.
 
-use crate::session::{ConnectionView, LinkView, PeerView, Snapshot};
+use crate::session::{CapsView, ConnectionView, LinkView, PeerView, Snapshot};
 
 /// What the icon menu shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +56,10 @@ impl MenuView {
                     }
                     PeerView::Paired { .. } => {}
                 }
+                if no_elevated_input(caps) {
+                    status.push_str(&format!(" · {NO_ELEVATED_INPUT_SHORT}"));
+                    tooltip.push_str(&format!(" · {NO_ELEVATED_INPUT_SHORT}"));
+                }
                 MenuView { tooltip, status }
             }
             Snapshot::Connecting => MenuView {
@@ -84,6 +88,20 @@ fn link_words(c: &ConnectionView) -> Option<String> {
         ConnectionView::Reconnecting => Some("reconnecting…".into()),
         ConnectionView::Disconnected { .. } => Some("disconnected".into()),
     }
+}
+
+/// What the tray says when elevated windows get no input on this machine (T-372); the module's
+/// reason on the Machine page says why and what to do.
+pub const NO_ELEVATED_INPUT_SHORT: &str = "no input over admin windows";
+
+/// This machine's protected screens module says elevated windows get no input.
+fn no_elevated_input(caps: &CapsView) -> bool {
+    caps.here.modules.iter().any(|m| {
+        m.id == "secure_desktop"
+            && m.reason
+                .as_deref()
+                .is_some_and(|r| r.contains(tandem_proto::NO_ELEVATED_INPUT))
+    })
 }
 
 /// A rectangle in physical desktop pixels.
@@ -219,6 +237,52 @@ mod tests {
             *desk = Config::default();
         }
         assert_eq!(MenuView::of(&bare).status, "machine A off");
+    }
+
+    fn secure_reason(snapshot: &mut Snapshot, reason: Option<&str>) {
+        let Snapshot::Connected { caps, .. } = snapshot else {
+            panic!("not connected");
+        };
+        caps.here.modules.retain(|m| m.id != "secure_desktop");
+        caps.here.modules.push(crate::session::ModuleView {
+            id: "secure_desktop",
+            name: "Protected screens".into(),
+            detail: String::new(),
+            state: crate::session::ModuleStateView::Unavailable,
+            reason: reason.map(str::to_owned),
+            switchable: false,
+        });
+    }
+
+    /// T-372: elevated windows without input used to fail silently.
+    #[test]
+    fn the_pc_menu_warns_only_when_elevated_windows_get_no_input() {
+        let mut s = connected(B, State::initial(B), paired());
+        secure_reason(
+            &mut s,
+            Some(&format!(
+                "{}: install it again",
+                tandem_proto::NO_ELEVATED_INPUT
+            )),
+        );
+        let v = MenuView::of(&s);
+        assert!(v.status.ends_with(NO_ELEVATED_INPUT_SHORT), "{}", v.status);
+        assert!(
+            v.tooltip.ends_with(NO_ELEVATED_INPUT_SHORT),
+            "{}",
+            v.tooltip
+        );
+        // Through the user pipe: only the secure desktop is missing, no warning.
+        secure_reason(
+            &mut s,
+            Some("Elevated windows get the keyboard and mouse; ..."),
+        );
+        assert_eq!(MenuView::of(&s).status, "Mac off");
+        secure_reason(&mut s, None);
+        assert_eq!(MenuView::of(&s).status, "Mac off");
+        // The Mac has no such module.
+        let mac = MenuView::of(&connected(A, State::initial(A), paired()));
+        assert!(!mac.status.contains(NO_ELEVATED_INPUT_SHORT));
     }
 
     #[test]

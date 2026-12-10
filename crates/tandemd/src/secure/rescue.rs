@@ -202,9 +202,23 @@ impl ClientClock {
 
     /// The client being served past [`CLIENT_LIMIT`], if any, by number.
     pub fn overdue(&self, now: Instant) -> Option<u64> {
+        self.overdue_after(now, CLIENT_LIMIT)
+    }
+
+    /// The client silent for `limit` or more since its start or its last [`ClientClock::touch`].
+    pub fn overdue_after(&self, now: Instant, limit: Duration) -> Option<u64> {
         let c = self.lock();
-        c.1.filter(|s| now.saturating_duration_since(*s) >= CLIENT_LIMIT)
+        c.1.filter(|s| now.saturating_duration_since(*s) >= limit)
             .map(|_| c.0)
+    }
+
+    /// The client being served did something at `now` (same number: a cancel already decided
+    /// for it still applies only to it).
+    pub fn touch(&self, now: Instant) {
+        let mut c = self.lock();
+        if c.1.is_some() {
+            c.1 = Some(now);
+        }
     }
 
     /// Calls `cancel` while still serving client `generation`, under the clock's lock: the
@@ -696,6 +710,24 @@ mod tests {
         assert!(cancelled);
         clock.end();
         assert!(!clock.cancel_if(second, || {}), "nothing being served");
+    }
+
+    #[test]
+    fn activity_moves_the_deadline_of_the_same_client() {
+        let clock = ClientClock::default();
+        let t = Instant::now();
+        clock.touch(t);
+        assert_eq!(
+            clock.overdue_after(t + CLIENT_LIMIT * 10, CLIENT_LIMIT),
+            None
+        );
+        let id = clock.start(t);
+        clock.touch(t + CLIENT_LIMIT);
+        assert_eq!(clock.overdue_after(t + CLIENT_LIMIT, CLIENT_LIMIT), None);
+        assert_eq!(
+            clock.overdue_after(t + CLIENT_LIMIT * 2, CLIENT_LIMIT),
+            Some(id)
+        );
     }
 
     #[test]

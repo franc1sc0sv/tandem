@@ -90,7 +90,7 @@ fn run_rescue(session: u32) -> io::Result<()> {
 }
 
 /// The SID of the user signed in to `session`, as a string.
-fn session_user_sid(session: u32) -> io::Result<String> {
+pub(super) fn session_user_sid(session: u32) -> io::Result<String> {
     let mut token = HANDLE::default();
     // SAFETY: `token` is an out pointer; the handle is owned below. LocalSystem holds the
     // SeTcbPrivilege the call needs.
@@ -124,7 +124,7 @@ fn session_user_sid(session: u32) -> io::Result<String> {
 }
 
 /// This thread, as a handle another thread can cancel its blocking pipe reads with.
-fn this_thread() -> io::Result<Owned> {
+pub(super) fn this_thread() -> io::Result<Owned> {
     // SAFETY: no pointers; the handle is owned by the returned value.
     unsafe { OpenThread(THREAD_TERMINATE, false, GetCurrentThreadId()) }
         .map(Owned)
@@ -149,7 +149,7 @@ fn watchdog(thread: Owned, clock: Arc<ClientClock>) {
 }
 
 /// The client process's session.
-fn client_session(pipe: &Owned) -> io::Result<u32> {
+pub(super) fn client_session(pipe: &Owned) -> io::Result<u32> {
     let mut pid = 0u32;
     // SAFETY: live server end of the pipe with a client connected; `pid` is an out pointer.
     unsafe { GetNamedPipeClientProcessId(pipe.0, &mut pid) }.map_err(win_err)?;

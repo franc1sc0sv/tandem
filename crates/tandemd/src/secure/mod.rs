@@ -24,7 +24,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use tandem_proto::ModuleState;
+use tandem_proto::{ModuleState, NO_ELEVATED_INPUT};
 
 pub mod desktop;
 pub mod helper;
@@ -34,6 +34,7 @@ pub mod rescue;
 pub mod routed;
 pub mod supervisor;
 pub mod uipi;
+pub mod user_input;
 #[cfg(windows)]
 pub mod windows;
 
@@ -69,6 +70,9 @@ pub enum SecureStatus {
     Outdated = 4,
     /// Injection goes through the helper.
     Connected = 5,
+    /// Unelevated agent through the helper's user pipe (T-372): elevated windows work, the
+    /// secure desktop and Ctrl+Alt+Del do not.
+    ElevatedWindowsOnly = 6,
 }
 
 impl SecureStatus {
@@ -79,6 +83,7 @@ impl SecureStatus {
             3 => SecureStatus::NoAccess,
             4 => SecureStatus::Outdated,
             5 => SecureStatus::Connected,
+            6 => SecureStatus::ElevatedWindowsOnly,
             _ => SecureStatus::Unknown,
         }
     }
@@ -128,17 +133,28 @@ pub fn module_state(status: SecureStatus) -> ModuleState {
 pub fn module_state_with(status: SecureStatus, blocked: Option<&uipi::Blocked>) -> ModuleState {
     let reason = match status {
         SecureStatus::Connected => return ModuleState::Active,
+        // Elevated windows work: only the secure desktop is missing, nothing to warn about.
+        SecureStatus::ElevatedWindowsOnly => {
+            return ModuleState::Unavailable {
+                reason: "Elevated windows get the keyboard and mouse; UAC prompts, the lock \
+                         screen and Ctrl+Alt+Del need the agent elevated (Tandem under Program \
+                         Files, installed with administrator)"
+                    .into(),
+            };
+        }
         SecureStatus::Unknown | SecureStatus::NotInstalled => {
-            "It needs Tandem's system service: install it from the setup (asks for administrator)"
+            "it needs Tandem's system service: install it from the setup (asks for administrator)"
         }
         SecureStatus::NotRunning => "Tandem's system service is installed but not running",
         SecureStatus::NoAccess => {
-            "The agent runs without elevation: install Tandem under Program Files with administrator"
+            "the agent runs without elevation and Tandem's system service is from an older \
+             version: install it again from the setup"
         }
         SecureStatus::Outdated => {
             "Tandem's system service is from another version: install it again from the setup"
         }
     };
+    let reason = format!("{NO_ELEVATED_INPUT}: {reason}");
     let reason = match blocked {
         Some(b) => format!("{}. {reason}", uipi::blocked_reason(&b.process)),
         None => reason.to_owned(),
@@ -165,6 +181,7 @@ mod tests {
             SecureStatus::NoAccess,
             SecureStatus::Outdated,
             SecureStatus::Connected,
+            SecureStatus::ElevatedWindowsOnly,
         ] {
             assert_eq!(SecureStatus::from_u8(s as u8), s);
         }

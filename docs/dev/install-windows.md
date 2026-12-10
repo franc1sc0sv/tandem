@@ -80,7 +80,10 @@ depends on whether the installer has administrator:
 - **Without administrator, or with the program at a user-writable path** (the
   per-user install in `%LOCALAPPDATA%\Tandem`): the `HKCU` `Run` key, value
   `tandemd` = `"…\Tandem\tandemw.exe"`, and a warning in the log and on the console. The agent runs
-  unelevated and so does whatever is launched in a tunnel.
+  unelevated and so does whatever is launched in a tunnel. With the service installed, the
+  keyboard and mouse still reach elevated windows through its user pipe (T-372), so the input
+  does not depend on how the agent was started; only UAC prompts, the lock screen and
+  Ctrl+Alt+Del need the elevated agent.
 
 To go from one to the other, run `tandemd --install` (or the installer) again as
 administrator. Uninstalling removes both; removing the task also requires administrator (if the
