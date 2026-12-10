@@ -149,6 +149,12 @@ async fn a_process_goes_from_running_to_ended_and_leaves_the_ui_list() {
         .expect("process");
     assert_eq!(done.state, ProcessState::Exited { code: Some(101) });
     assert!(done.duration.is_some());
+    // The host releases the tree on its own task, which may finish just after the origin
+    // already sees the exit: it is waited for, with a limit.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !fake.is_released() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(
         fake.is_released(),
         "with the output closed, the tree no longer remains"

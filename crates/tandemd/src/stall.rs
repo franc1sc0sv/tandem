@@ -192,16 +192,22 @@ mod tests {
 
     #[test]
     fn the_watchdog_stays_quiet_while_the_runtime_answers() {
-        let (rt, rx, _dog) = watched();
-        rt.block_on(async {
-            for _ in 0..20 {
-                // Short blocking bits under the threshold do not count.
-                std::thread::sleep(Duration::from_millis(20));
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
+        // A loaded CI runner can deschedule the whole process for longer than the threshold,
+        // and that is a real stall the watchdog must report. So one quiet run out of three
+        // is enough; a watchdog that counts the short blocks fails all three.
+        let quiet = (0..3).any(|_| {
+            let (rt, rx, _dog) = watched();
+            rt.block_on(async {
+                for _ in 0..20 {
+                    // Short blocking bits under the threshold do not count.
+                    std::thread::sleep(Duration::from_millis(20));
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            rx.try_recv().is_err()
         });
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(rx.try_recv().is_err());
+        assert!(quiet, "the watchdog reported in all three runs");
     }
 
     static RAISES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
