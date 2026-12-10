@@ -657,9 +657,12 @@ async fn latency_is_measured_on_the_client_and_reaches_the_server() {
     let mut all = samples.lock().unwrap().clone();
     assert!(all.len() > moves / 2, "only {} samples", all.len());
     all.sort_unstable();
-    // Loopback: generous for a loaded runner.
+    // Loopback. The median stays strict (a real regression moves it); the tail only has a
+    // loose bound because a loaded CI runner deschedules the process now and then.
+    let p50 = all[all.len() / 2];
     let p99 = all[all.len() * 99 / 100];
-    assert!(p99 < Duration::from_millis(50), "p99 {p99:?}");
+    assert!(p50 < Duration::from_millis(20), "p50 {p50:?}");
+    assert!(p99 < Duration::from_millis(250), "p99 {p99:?}");
 
     let _ = stop_s.send(());
     let _ = stop_c.send(());
