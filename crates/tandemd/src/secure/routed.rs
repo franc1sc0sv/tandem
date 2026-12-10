@@ -365,12 +365,23 @@ impl<L: InputSink> RoutedSink<L> {
     }
 
     /// Sends `request` to the helper. `None` if there is no link or it broke (then it is
-    /// dropped and a reconnection is due).
+    /// dropped and a reconnection is due). A broken link is reopened once right away: the user
+    /// pipe drops a link that stayed idle (T-372), and the event that finds it must not be
+    /// lost or go out locally into UIPI.
     fn call(&mut self, request: &Request) -> Option<Reply> {
         let link = self.link.as_mut()?;
         match link.call(request) {
             Ok(reply) => Some(reply),
             Err(e) => {
+                tracing::debug!(error = %e, "the helper link broke; opening it again");
+                self.link = None;
+                self.next_attempt = None;
+                self.ensure_link(Instant::now());
+                if let Some(link) = self.link.as_mut()
+                    && let Ok(reply) = link.call(request)
+                {
+                    return Some(reply);
+                }
                 tracing::info!(error = %e, "lost the secure desktop helper; injecting locally");
                 self.link = None;
                 self.next_attempt = None;
@@ -568,6 +579,8 @@ mod tests {
         connects: usize,
         /// The local sink fails like `SetCursorPos` under UIPI.
         fail_local: bool,
+        /// The open link breaks at its next request (the helper dropped it as idle).
+        drop_link: bool,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -599,7 +612,7 @@ mod tests {
                     _ => Reply::Ok,
                 });
             }
-            if mode == Mode::Breaks {
+            if mode == Mode::Breaks || std::mem::take(&mut self.seen.lock().unwrap().drop_link) {
                 return Err(io::Error::from(io::ErrorKind::BrokenPipe));
             }
             self.seen.lock().unwrap().helper.push(request.clone());
@@ -844,6 +857,23 @@ mod tests {
         *mode.lock().unwrap() = Mode::Up;
         s.send_at(&[mouse()], t + RECONNECT_EVERY).unwrap();
         assert_eq!(injected(&seen.lock().unwrap()).len(), 1);
+        assert_eq!(s.status(), SecureStatus::Connected);
+    }
+
+    /// Review of #241: the user pipe drops a link that stays idle; the next event opens it
+    /// again instead of going out locally (into UIPI, over an elevated window).
+    #[test]
+    fn a_link_dropped_as_idle_is_reopened_for_the_same_event() {
+        let t = Instant::now();
+        let (mut s, seen, _) = sink(Mode::Up);
+        s.send_at(&[mouse()], t).unwrap();
+        seen.lock().unwrap().drop_link = true;
+        s.send_at(&[key(0x1E, false, true)], t + Duration::from_secs(60))
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(seen.local.is_empty());
+        assert_eq!(injected(&seen).len(), 2);
+        assert_eq!(seen.connects, 2);
         assert_eq!(s.status(), SecureStatus::Connected);
     }
 

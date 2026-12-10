@@ -99,8 +99,10 @@ serves a second input pipe, `\\.\pipe\tandem-secure-user-<session>` (`secure::us
 `secure::windows::user_input`):
 
 - the same hardening as the hidden-screens pipe: DACL for SYSTEM and the session's user, medium
-  integrity label, first-instance flag, same-session check, hello within 3 s (then the client
-  keeps the pipe: the agent holds one link), and the agent checks that the server is LocalSystem;
+  integrity label, first-instance flag, same-session check, hello within 3 s, then at most 30 s
+  of silence between requests (the agent holds one link and reopens it at its next event, so a
+  process that greets and sits on the only instance is dropped), and the agent checks that the
+  server is LocalSystem;
 - only `Inject` batches after the hello: `Sas` is refused, anything that is not a valid frame
   ends the connection, at most 64 records per batch, only keyboard and mouse flags `SendInput`
   documents, and a token bucket of 5,000 records per second with bursts of 500 (a 1000 Hz mouse

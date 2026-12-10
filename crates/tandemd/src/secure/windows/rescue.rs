@@ -135,7 +135,7 @@ pub(super) fn this_thread() -> io::Result<Owned> {
 /// process that connects and says nothing cannot keep the pipe from the agent. Only the client
 /// it saw overdue is cut ([`ClientClock`]). It does not help with a thread stuck outside
 /// synchronous I/O, which the pipe thread never is: it only reads, writes and stores the set.
-pub(super) fn watchdog(thread: Owned, clock: Arc<ClientClock>) {
+fn watchdog(thread: Owned, clock: Arc<ClientClock>) {
     loop {
         std::thread::sleep(Duration::from_millis(250));
         if let Some(generation) = clock.overdue(Instant::now()) {

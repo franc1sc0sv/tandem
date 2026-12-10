@@ -9,6 +9,7 @@ use std::mem::ManuallyDrop;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
@@ -18,14 +19,15 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
 use windows::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
 
+use super::Owned;
 use super::current_session;
 use super::desktop::{WinDesktops, attach_default};
 use super::pipe::{Descriptor, create_pipe, server_is_system};
-use super::rescue::{client_session, session_user_sid, this_thread, watchdog};
+use super::rescue::{client_session, session_user_sid, this_thread};
 use crate::secure::desktop::Desktops;
 use crate::secure::rescue::{ClientClock, hidden_pipe_sddl};
 use crate::secure::routed::{ConnectError, FramedLink, HelperConnector, HelperLink};
-use crate::secure::user_input::{UserInputServer, user_pipe_name};
+use crate::secure::user_input::{UserInputServer, client_limit, user_pipe_name};
 
 /// Starts the user input pipe; a failure only costs elevated windows to an unelevated agent.
 pub fn spawn_user_input(session: u32) {
@@ -53,15 +55,16 @@ fn serve(session: u32) -> io::Result<()> {
     let sd = Descriptor::from_sddl(&hidden_pipe_sddl(&sid))?;
     let name = user_pipe_name(session);
     let pipe = create_pipe(&name, &sd)?;
-    // The client has the hello limit to greet; after the hello it keeps the pipe (the agent
-    // holds one link), so only a silent client is cut.
+    // The client has the hello limit to greet and then the idle limit between requests: a
+    // process that greets and sits on the only instance is dropped (review of #241).
     let clock = Arc::new(ClientClock::default());
+    let greeted = Arc::new(AtomicBool::new(false));
     {
         let thread = this_thread()?;
-        let clock = clock.clone();
+        let (clock, greeted) = (clock.clone(), greeted.clone());
         std::thread::Builder::new()
             .name("tandem-user-input-watchdog".into())
-            .spawn(move || watchdog(thread, clock))?;
+            .spawn(move || idle_watchdog(thread, &clock, &greeted))?;
     }
     tracing::info!(session, pipe = %name, "user input pipe serving");
     loop {
@@ -81,13 +84,17 @@ fn serve(session: u32) -> io::Result<()> {
         }
         match client_session(&pipe) {
             Ok(s) if s == session => {
+                greeted.store(false, Ordering::Relaxed);
                 clock.start(Instant::now());
                 // SAFETY: the File borrows the pipe handle for this client only: ManuallyDrop
                 // keeps it from closing it, so the same instance serves the next client.
                 let file = ManuallyDrop::new(unsafe { File::from_raw_handle(pipe.0.0) });
                 let mut stream: &File = &file;
-                let greeted_clock = clock.clone();
-                match server.serve(&mut stream, &mut || greeted_clock.end()) {
+                let mut activity = |said_hello: bool| {
+                    greeted.store(said_hello, Ordering::Relaxed);
+                    clock.touch(Instant::now());
+                };
+                match server.serve(&mut stream, &mut activity) {
                     Ok(()) => tracing::info!("user input client disconnected"),
                     Err(e) => tracing::info!(error = %e, "user input client ended"),
                 }
@@ -98,6 +105,22 @@ fn serve(session: u32) -> io::Result<()> {
         }
         // SAFETY: live pipe handle; it drops the client so the next one can connect.
         let _ = unsafe { DisconnectNamedPipe(pipe.0) };
+    }
+}
+
+/// Cuts the client silent past its limit ([`client_limit`]): its blocking read is cancelled.
+/// Only the client it saw overdue is cut ([`ClientClock`]).
+fn idle_watchdog(thread: Owned, clock: &ClientClock, greeted: &AtomicBool) {
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        let limit = client_limit(greeted.load(Ordering::Relaxed));
+        if let Some(generation) = clock.overdue_after(Instant::now(), limit) {
+            clock.cancel_if(generation, || {
+                // SAFETY: a live handle with THREAD_TERMINATE access to the serving thread;
+                // only its pending synchronous I/O is cancelled.
+                let _ = unsafe { windows::Win32::System::IO::CancelSynchronousIo(thread.0) };
+            });
+        }
     }
 }
 

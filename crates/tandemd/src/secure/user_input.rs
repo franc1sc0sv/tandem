@@ -160,12 +160,13 @@ impl<S: InputSink> UserInputServer<S> {
         Reply::from_send(self.sink.send(&inputs))
     }
 
-    /// Serves one client until it closes. Nothing is injected before the hello; `greeted` is
-    /// called once after it (the Windows side stops the hello deadline there).
+    /// Serves one client until it closes. Nothing is injected before the hello; `activity` is
+    /// called after each request with whether the client already said hello (the Windows side
+    /// moves its deadline: [`client_limit`]).
     pub fn serve(
         &mut self,
         stream: &mut (impl Read + Write),
-        greeted: &mut dyn FnMut(),
+        activity: &mut dyn FnMut(bool),
     ) -> io::Result<()> {
         let mut said_hello = false;
         while let Some(request) = read_frame::<Request>(stream)? {
@@ -175,10 +176,8 @@ impl<S: InputSink> UserInputServer<S> {
             } else {
                 Reply::Failed("the first request must be the hello".into())
             };
-            if !said_hello && is_hello && reply == Reply::Ok {
-                said_hello = true;
-                greeted();
-            }
+            said_hello |= is_hello && reply == Reply::Ok;
+            activity(said_hello);
             write_frame(stream, &reply)?;
         }
         Ok(())
@@ -187,6 +186,15 @@ impl<S: InputSink> UserInputServer<S> {
 
 /// Time a client of the user pipe has to say hello (the T-370 client limit).
 pub const HELLO_LIMIT: Duration = super::rescue::CLIENT_LIMIT;
+/// Silence after which a greeted client is dropped: the pipe has one instance, and a process
+/// that greets and then sits on it would keep the agent out. The agent reconnects by itself
+/// at its next event.
+pub const IDLE_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long a client may stay silent: until its hello, then between requests.
+pub fn client_limit(greeted: bool) -> Duration {
+    if greeted { IDLE_LIMIT } else { HELLO_LIMIT }
+}
 
 #[cfg(test)]
 mod tests {
@@ -384,12 +392,12 @@ mod tests {
             },
             Request::Inject(vec![mouse()]),
         ]);
-        let mut greeted = 0;
-        r.server.serve(&mut d, &mut || greeted += 1).unwrap();
+        let mut greeted = Vec::new();
+        r.server.serve(&mut d, &mut |g| greeted.push(g)).unwrap();
         let got = replies(&d);
         assert!(matches!(got[0], Reply::Failed(_)));
         assert_eq!(got[1..], [Reply::Ok, Reply::Ok]);
-        assert_eq!(greeted, 1);
+        assert_eq!(greeted, [false, true, true], "each request is activity");
         assert_eq!(r.sent.borrow().len(), 1);
     }
 
@@ -403,14 +411,21 @@ mod tests {
             input: io::Cursor::new(garbage),
             output: Vec::new(),
         };
-        assert!(r.server.serve(&mut d, &mut || {}).is_err());
+        assert!(r.server.serve(&mut d, &mut |_| {}).is_err());
         // A frame over the size limit is refused before reading it.
         let mut d = Duplex {
             input: io::Cursor::new(u32::MAX.to_le_bytes().to_vec()),
             output: Vec::new(),
         };
-        assert!(r.server.serve(&mut d, &mut || {}).is_err());
+        assert!(r.server.serve(&mut d, &mut |_| {}).is_err());
         assert!(r.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_greeted_client_that_goes_quiet_is_dropped_later_than_a_silent_one() {
+        assert_eq!(client_limit(false), HELLO_LIMIT);
+        assert_eq!(client_limit(true), IDLE_LIMIT);
+        assert!(IDLE_LIMIT > HELLO_LIMIT);
     }
 
     #[test]

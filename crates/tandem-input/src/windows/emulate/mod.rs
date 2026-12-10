@@ -27,8 +27,9 @@
 //!   without events, through [`Emulator::watch`]) it asks again how the cursor is. Hidden
 //!   while MouseKeys is already on means the trick was undone (the user's shortcut, another
 //!   app): it is applied again. Suppressed (`CURSOR_SUPPRESSED`, Windows hides it after touch
-//!   or pen input until the mouse moves) gets one absolute move as real input. Each is logged
-//!   once per stay.
+//!   or pen input until the mouse moves) gets one absolute move as real input, where the
+//!   cursor really is. At most [`MAX_CURSOR_REPAIRS`] per streak, with a doubling wait. Each
+//!   kind is logged once per stay.
 
 #[cfg(windows)]
 mod sys;
@@ -89,6 +90,11 @@ pub const INPUT_KEEPALIVE: Duration = Duration::from_millis(500);
 /// How often, while the focus is here, it checks again whether the cursor is drawn (a
 /// mouse that was unplugged or plugged in).
 pub const CURSOR_CHECK_EVERY: Duration = Duration::from_secs(1);
+
+/// Repairs of a cursor that stays hidden or suppressed, per stay: after them the watchdog stops
+/// (MouseKeys or a move that does not help once will not help every second). They come with a
+/// doubling wait (1, 2, 4, 8 s); a cursor drawn again or a new stay starts over.
+pub const MAX_CURSOR_REPAIRS: u64 = 5;
 
 /// Range of `SendInput`'s normalized absolute coordinates.
 const ABS_SCALE: i64 = 65_536;
@@ -268,6 +274,9 @@ pub struct Emulator<S: InputSink> {
     logged: (bool, bool),
     /// Times the watchdog had to repair the cursor (tests and logs).
     repairs: u64,
+    /// Repairs since the cursor was last drawn, and when the next one may come.
+    streak: u64,
+    next_repair: Option<Instant>,
 }
 
 impl<S: InputSink> Emulator<S> {
@@ -289,6 +298,8 @@ impl<S: InputSink> Emulator<S> {
             sent_input_at: None,
             logged: (false, false),
             repairs: 0,
+            streak: 0,
+            next_repair: None,
         })
     }
 
@@ -302,6 +313,8 @@ impl<S: InputSink> Emulator<S> {
         self.focus = here;
         self.checked_at = None;
         self.logged = (false, false);
+        self.streak = 0;
+        self.next_repair = None;
         if here {
             self.check_cursor(now)
         } else if self.forced {
@@ -346,41 +359,72 @@ impl<S: InputSink> Emulator<S> {
         }
         self.checked_at = Some(now);
         match self.sink.cursor_state() {
-            CursorState::Showing => Ok(()),
+            CursorState::Showing => {
+                self.streak = 0;
+                self.next_repair = None;
+                Ok(())
+            }
             CursorState::Hidden if !self.forced => {
                 self.sink.force_cursor(true)?;
                 self.forced = true;
                 Ok(())
             }
             CursorState::Hidden => {
+                if !self.repair_due(now) {
+                    return Ok(());
+                }
                 if !self.logged.0 {
                     self.logged.0 = true;
                     tracing::warn!(
                         "the cursor is hidden although MouseKeys was on; applying it again"
                     );
                 }
-                self.repairs += 1;
                 // `force_cursor(true)` is idempotent while ours is on: off and on again.
                 self.sink.force_cursor(false)?;
                 self.sink.force_cursor(true)
             }
             CursorState::Suppressed => {
+                if !self.repair_due(now) {
+                    return Ok(());
+                }
                 if !self.logged.1 {
                     self.logged.1 = true;
                     tracing::info!("the cursor is suppressed (touch or pen); sending mouse input");
                 }
-                self.repairs += 1;
                 self.nudge(now)
             }
         }
     }
 
-    /// One absolute move to where the cursor is, as input: only mouse input ends a
-    /// suppressed cursor (`SetCursorPos` does not).
+    /// Whether a repair may run now ([`MAX_CURSOR_REPAIRS`], doubling wait); counts it if so.
+    fn repair_due(&mut self, now: Instant) -> bool {
+        if self.streak >= MAX_CURSOR_REPAIRS || self.next_repair.is_some_and(|t| now < t) {
+            return false;
+        }
+        self.streak += 1;
+        self.repairs += 1;
+        let wait = CURSOR_CHECK_EVERY * (1u32 << self.streak.min(16));
+        self.next_repair = Some(now + wait);
+        if self.streak == MAX_CURSOR_REPAIRS {
+            tracing::warn!(
+                repairs = self.streak,
+                "the cursor stays hidden; the watchdog stops until it is drawn or the focus comes back"
+            );
+        }
+        true
+    }
+
+    /// One absolute move to where the cursor really is, as input: only mouse input ends a
+    /// suppressed cursor (`SetCursorPos` does not), and the cursor must not jump back to the
+    /// last pixel Tandem injected if the user moved it since.
     fn nudge(&mut self, now: Instant) -> Result<(), EmulateError> {
         let px = self
-            .last_px
+            .sink
+            .cursor_pos()
+            .or(self.last_px)
             .unwrap_or((self.pos.x.floor() as i32, self.pos.y.floor() as i32));
+        self.pos = self.desktop.clamp(px_center(px));
+        self.last_px = Some(px);
         let (nx, ny) = self.desktop.normalize(px.0, px.1);
         let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
         self.send(&[WinInput::mouse(nx, ny, 0, flags)])?;

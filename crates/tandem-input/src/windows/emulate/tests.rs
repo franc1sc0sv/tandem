@@ -20,6 +20,8 @@ struct FakeSink {
     set_pos: Vec<(i32, i32)>,
     /// Windows suppresses the cursor (touch or pen) until mouse input arrives.
     suppressed: bool,
+    /// MouseKeys changes nothing: the cursor stays hidden.
+    mousekeys_ignored: bool,
 }
 
 impl FakeSink {
@@ -35,6 +37,7 @@ impl FakeSink {
             can_set_pos: false,
             set_pos: Vec::new(),
             suppressed: false,
+            mousekeys_ignored: false,
         }
     }
 
@@ -83,7 +86,7 @@ impl InputSink for FakeSink {
     }
 
     fn cursor_hidden(&self) -> bool {
-        self.no_mouse && !self.mousekeys
+        self.no_mouse && (!self.mousekeys || self.mousekeys_ignored)
     }
 
     fn cursor_state(&self) -> CursorState {
@@ -712,6 +715,77 @@ fn a_suppressed_cursor_gets_one_mouse_input() {
     assert!(e.sink().forced.is_empty());
     e.watch_at(t0 + CURSOR_CHECK_EVERY * 2).unwrap();
     assert_eq!(e.cursor_repairs(), 1);
+}
+
+/// Review of #241: the nudge went to the last injected pixel, so a cursor the user had moved
+/// on the PC jumped back. It goes where the cursor really is.
+#[test]
+fn the_nudge_keeps_the_cursor_where_it_really_is() {
+    let mut e = emu(single(1920, 1080), (10, 10));
+    let t0 = Instant::now();
+    e.set_focus_at(true, t0).unwrap();
+    e.emulate(&InputEvent::MotionAbsolute { x: 100.0, y: 100.0 })
+        .unwrap();
+    // The local mouse (or a touch) moved it since.
+    e.sink_mut().cursor = Some((700, 400));
+    e.sink_mut().suppressed = true;
+    let before = e.sink().calls.len();
+    e.watch_at(t0 + CURSOR_CHECK_EVERY).unwrap();
+    assert_eq!(e.sink().calls.len(), before + 1);
+    assert_eq!(e.sink().cursor, Some((700, 400)), "no jump back");
+    // The next relative move starts from there too.
+    e.emulate(&InputEvent::MotionRelative { dx: 5.0, dy: 0.0 })
+        .unwrap();
+    assert_eq!(e.sink().cursor, Some((705, 400)));
+}
+
+/// Review of #241: a cursor that stays hidden although MouseKeys is on was repaired every
+/// second forever. The repairs back off and stop after a few; drawn again or a new stay
+/// starts over.
+#[test]
+fn hidden_cursor_repairs_are_bounded() {
+    let mut e = emu(single(1920, 1080), (10, 10));
+    e.sink_mut().no_mouse = true;
+    // MouseKeys does not help on this machine: the cursor stays hidden.
+    e.sink_mut().mousekeys_ignored = true;
+    let t0 = Instant::now();
+    e.set_focus_at(true, t0).unwrap();
+    for s in 1..=600u32 {
+        e.watch_at(t0 + Duration::from_secs(u64::from(s))).unwrap();
+    }
+    assert!(e.cursor_repairs() >= 1);
+    assert!(
+        e.cursor_repairs() <= MAX_CURSOR_REPAIRS,
+        "{} repairs in ten minutes",
+        e.cursor_repairs()
+    );
+    // A new stay tries again.
+    let t1 = t0 + Duration::from_secs(700);
+    e.set_focus_at(false, t1).unwrap();
+    let before = e.cursor_repairs();
+    e.set_focus_at(true, t1).unwrap();
+    e.watch_at(t1 + CURSOR_CHECK_EVERY).unwrap();
+    assert_eq!(e.cursor_repairs(), before + 1);
+}
+
+#[test]
+fn a_cursor_drawn_again_resets_the_backoff() {
+    let mut e = emu(single(1920, 1080), (10, 10));
+    e.sink_mut().no_mouse = true;
+    e.sink_mut().mousekeys_ignored = true;
+    let t0 = Instant::now();
+    e.set_focus_at(true, t0).unwrap();
+    for s in 1..=120u32 {
+        e.watch_at(t0 + Duration::from_secs(u64::from(s))).unwrap();
+    }
+    let spent = e.cursor_repairs();
+    // A mouse plugged in: drawn.
+    e.sink_mut().no_mouse = false;
+    e.watch_at(t0 + Duration::from_secs(121)).unwrap();
+    // Unplugged again: repaired at the next check, not after the old backoff.
+    e.sink_mut().no_mouse = true;
+    e.watch_at(t0 + Duration::from_secs(122)).unwrap();
+    assert_eq!(e.cursor_repairs(), spent + 1);
 }
 
 #[test]
