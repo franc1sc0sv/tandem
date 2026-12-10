@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 
 use tandem_core::{Config, DisplayKey, Machine, MonitorLink, ScreenSpec, State};
 use tandem_input::displays::Display;
-use tandem_input::geometry::{Arrangement, GeometryError, Layout, LayoutOptions, Rect, Screen};
+use tandem_input::geometry::{
+    Arrangement, GeometryError, Layout, LayoutOptions, Rect, Screen, ScreenId,
+};
 use tandem_proto::ScreenRect;
 
 pub fn to_wire(s: &Screen) -> ScreenRect {
@@ -112,8 +114,24 @@ pub fn arrangement(
     Arrangement {
         a: of(Machine::A),
         b: of(Machine::B),
-        a_side: desk.arrangement.map(|a| a.a_side).unwrap_or_default(),
-        align: desk.arrangement.map(|a| a.align),
+        a_side: desk
+            .arrangement
+            .as_ref()
+            .map(|a| a.a_side)
+            .unwrap_or_default(),
+        align: desk.arrangement.as_ref().map(|a| a.align),
+        // The custom order names screens by the id each system reports: the same ones as
+        // `mine`/`theirs` and the `[[screens]]`, so a re-read finds them in their place.
+        order: desk
+            .arrangement
+            .as_ref()
+            .map(|a| {
+                a.order
+                    .iter()
+                    .map(|r| (r.machine, ScreenId(r.id.clone())))
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -158,6 +176,7 @@ pub fn shown_elsewhere(
 mod tests {
     use proptest::prelude::*;
     use tandem_core::{Align, LinkState, Powered, Scale, Side};
+    use tandem_input::geometry::{Motion, Point};
 
     use super::*;
 
@@ -231,6 +250,52 @@ mod tests {
     }
 
     #[test]
+    fn a_reread_of_the_displays_does_not_reset_the_custom_order() {
+        // The PC to the right of the Mac's 34", which the preset would put after the
+        // built-in display (T-369).
+        let desk = Config {
+            arrangement: Some(tandem_core::Arrangement {
+                order: vec![
+                    tandem_core::ScreenRef::new(Machine::A, "laptop"),
+                    tandem_core::ScreenRef::new(Machine::A, "34"),
+                    tandem_core::ScreenRef::new(Machine::B, "27"),
+                ],
+                ..Default::default()
+            }),
+            ..Config::default()
+        };
+        let pc = [mon("27", 0, 2560)];
+        let read = |mac: &[Screen]| {
+            layout(
+                &desk,
+                &both_on(),
+                Machine::A,
+                (mac, &pc),
+                &Links::new(),
+                LayoutOptions::default(),
+            )
+            .unwrap()
+        };
+        let cross = |l: &Layout| l.step(Machine::B, Point::new(10.0, 700.0), -30.0, 0.0);
+        let first = read(&[mon("34", 0, 3440), mon("laptop", -1512, 1512)]);
+        let Motion::Cross { pos, .. } = cross(&first) else {
+            panic!("the PC does not cross");
+        };
+        assert_eq!(pos.x, 3439.0, "into the 34\"'s right edge");
+        // The system lists them in another order and the 34" goes away and comes back: the
+        // crossing stays where the user put it.
+        let without = read(&[mon("laptop", -1512, 1512)]);
+        assert!(matches!(cross(&without), Motion::Cross { pos, .. } if pos.x == -1.0));
+        let again = read(&[mon("laptop", -1512, 1512), mon("34", 0, 3440)]);
+        assert_eq!(cross(&again), cross(&first));
+        assert_eq!(
+            desk.arrangement.as_ref().map(|a| a.order.len()),
+            Some(3),
+            "nothing rewrites the order"
+        );
+    }
+
+    #[test]
     fn declared_screens_replace_the_detected_ones_and_set_the_side() {
         let mut desk = Config {
             screens: vec![ScreenSpec {
@@ -247,6 +312,7 @@ mod tests {
         desk.arrangement = Some(tandem_core::Arrangement {
             a_side: Side::Right,
             align: Align::End,
+            ..Default::default()
         });
         let mine = [mon("mac-1", 0, 1512)];
         let theirs = [mon("pc-1", 0, 1920)];

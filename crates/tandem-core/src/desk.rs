@@ -840,8 +840,9 @@ mod tests {
         let arr = Arrangement {
             a_side: Side::Down,
             align: Align::Start,
+            ..Default::default()
         };
-        d.apply(DeskPatch::Arrangement(Some(arr))).unwrap();
+        d.apply(DeskPatch::Arrangement(Some(arr.clone()))).unwrap();
         d.apply(DeskPatch::Scenes(vec![Scene::new("t", "Work")]))
             .unwrap();
         d.apply(DeskPatch::Shortcuts(Shortcuts { lock: vec![] }))
@@ -852,7 +853,7 @@ mod tests {
             on: false,
         })
         .unwrap();
-        assert_eq!(d.arrangement, Some(arr));
+        assert_eq!(d.arrangement.as_ref(), Some(&arr));
         assert_eq!(d.scenes.len(), 1);
         assert!(d.shortcuts.lock.is_empty());
         assert_eq!(d.modules.get(Machine::B, "clipboard"), Some(false));
@@ -893,7 +894,7 @@ mod tests {
         let mut new = old.clone();
         assert_eq!(old.summary_of_changes(&new), None);
         // The default scenes are set by the agent when pairing; others, by a person.
-        new.scenes = crate::default_scenes(&new.machines, None);
+        new.scenes = crate::default_scenes(&new.machines);
         assert_eq!(old.summary_of_changes(&new), None);
         new.scenes.pop();
         assert_eq!(old.summary_of_changes(&new).as_deref(), Some("Scenes"));
@@ -1004,7 +1005,7 @@ mod tests {
     #[test]
     fn scenes_are_created_edited_and_deleted_by_patches() {
         let mut d = known();
-        d.scenes = crate::default_scenes(&d.machines, None);
+        d.scenes = crate::default_scenes(&d.machines);
         // Without an id, it comes from the name and does not clash with existing ones.
         let mut game = Scene::new("", "Game");
         game.shortcut = vec!["ControlLeft".into(), "AltLeft".into(), "Digit4".into()];
@@ -1045,7 +1046,7 @@ mod tests {
     #[test]
     fn a_shortcut_does_one_thing_only() {
         let mut d = known();
-        d.scenes = crate::default_scenes(&d.machines, None);
+        d.scenes = crate::default_scenes(&d.machines);
         let mut copy = Scene::new("", "Copy");
         // The same shortcut as "Work", in another order.
         copy.shortcut = vec!["Digit1".into(), "AltLeft".into(), "ControlLeft".into()];
@@ -1063,7 +1064,7 @@ mod tests {
     #[test]
     fn renaming_a_machine_renames_its_only_scene_too() {
         let mut d = known();
-        d.scenes = crate::default_scenes(&d.machines, None);
+        d.scenes = crate::default_scenes(&d.machines);
         let before = d.clone();
         d.apply(DeskPatch::Machine {
             side: Machine::B,
@@ -1082,7 +1083,7 @@ mod tests {
     #[test]
     fn swapping_sides_swaps_the_scenes() {
         let mut d = known();
-        d.scenes = crate::default_scenes(&d.machines, None);
+        d.scenes = crate::default_scenes(&d.machines);
         let swapped = d.clone().swap_sides();
         assert_eq!(swapped.scenes[1].require_on, Some(Machine::B));
         assert_eq!(swapped.scenes[1].name, "Only Mac");

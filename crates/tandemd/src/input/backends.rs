@@ -565,28 +565,51 @@ mod platform {
 /// This system's file detector and sender (T-121); `None` where there is none.
 #[cfg(windows)]
 pub fn platform_file_drag() -> Option<Arc<dyn crate::drag::FileDragBackend>> {
+    use std::sync::{Mutex, PoisonError};
+    use tandem_files::drag::DragDetector;
     use tandem_files::drag_target_windows::WindowsDropWatcher;
 
-    // Without the edge window there is no detector; the rest of the engine continues.
-    let watcher = match WindowsDropWatcher::new() {
+    type Watchers = Arc<Mutex<Vec<Arc<WindowsDropWatcher>>>>;
+
+    // One edge window per crossing strip: a custom order can have several (T-369). Without
+    // the first one there is no detector; the rest of the engine continues.
+    let first = match WindowsDropWatcher::new() {
         Ok(w) => Arc::new(w),
         Err(e) => {
             tracing::warn!("no file drag detector: {e}");
             return None;
         }
     };
-    struct Shared(Arc<WindowsDropWatcher>);
-    impl tandem_files::drag::DragDetector for Shared {
+    let watchers: Watchers = Arc::new(Mutex::new(vec![first]));
+    struct Shared(Watchers);
+    impl DragDetector for Shared {
         fn file_drag(&self) -> Option<Vec<std::path::PathBuf>> {
-            self.0.file_drag()
+            let all = self
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            all.iter().find_map(|w| w.file_drag())
         }
     }
-    let w = watcher.clone();
+    let w = watchers.clone();
     Some(Arc::new(
-        crate::drag::SystemFileDrag::new(Shared(watcher)).with_edge(move |edge| {
-            w.set_strip(edge.map(|(b, e)| {
-                tandem_files::drag_os::strip_rect(b, e, super::file_drag::STRIP_THICKNESS)
-            }));
+        crate::drag::SystemFileDrag::new(Shared(watchers)).with_edge(move |edges| {
+            let mut all = w.lock().unwrap_or_else(PoisonError::into_inner);
+            while all.len() < edges.len() {
+                match WindowsDropWatcher::new() {
+                    Ok(n) => all.push(Arc::new(n)),
+                    Err(e) => {
+                        tracing::warn!("no edge window for one more crossing strip: {e}");
+                        break;
+                    }
+                }
+            }
+            for (i, watcher) in all.iter().enumerate() {
+                watcher.set_strip(edges.get(i).map(|&(b, e)| {
+                    tandem_files::drag_os::strip_rect(b, e, super::file_drag::STRIP_THICKNESS)
+                }));
+            }
         }),
     ))
 }

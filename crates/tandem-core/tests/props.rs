@@ -44,7 +44,7 @@ impl Sim {
             Step::ShowMachine { monitor, machine } => {
                 self.shows.insert(monitor.clone(), *machine);
             }
-            Step::Arrange { layout } => self.layout = *layout,
+            Step::Arrange { layout } => self.layout = layout.clone(),
             _ => {}
         }
     }
@@ -87,7 +87,7 @@ impl Executor for Sim {
                 }
                 Step::Arrange { .. } => {
                     let undo = Step::Arrange {
-                        layout: self.layout,
+                        layout: self.layout.clone(),
                     };
                     self.before.push((step.clone(), undo));
                     self.set(step);
@@ -142,9 +142,31 @@ fn arrangement() -> impl Strategy<Value = Option<Arrangement>> {
         (
             proptest::sample::select(Side::ALL.to_vec()),
             proptest::sample::select(Align::ALL.to_vec()),
+            order(),
         )
-            .prop_map(|(a_side, align)| Arrangement { a_side, align }),
+            .prop_map(|(a_side, align, order)| Arrangement {
+                a_side,
+                align,
+                order,
+            }),
     )
+}
+
+/// A custom order (T-369): some screens of both machines, each one once.
+fn order() -> impl Strategy<Value = Vec<tandem_core::ScreenRef>> {
+    proptest::collection::vec((any::<bool>(), 0u8..4), 0..6).prop_map(|v| {
+        let mut out: Vec<tandem_core::ScreenRef> = Vec::new();
+        for (a, n) in v {
+            let r = tandem_core::ScreenRef::new(
+                if a { Machine::A } else { Machine::B },
+                format!("s{n}"),
+            );
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+        out
+    })
 }
 
 fn screen() -> impl Strategy<Value = ScreenSpec> {
@@ -496,9 +518,9 @@ proptest! {
         current in arrangement(),
         fail in proptest::option::of(0usize..8),
     ) {
-        let plan = scene.plan(&start, current, &Abilities::both_wake()).unwrap();
+        let plan = scene.plan(&start, current.clone(), &Abilities::both_wake()).unwrap();
         let mut sim = Sim::new(start.on, fail);
-        sim.layout = current;
+        sim.layout = current.clone();
         let shows = sim.shows.clone();
         let mut s = start.clone();
         let r = pollster::block_on(run(&mut s, &plan, &mut sim));

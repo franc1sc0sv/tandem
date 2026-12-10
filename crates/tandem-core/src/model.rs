@@ -346,9 +346,31 @@ pub struct ScreenSpec {
     pub scale: Scale,
 }
 
+/// A screen named in the custom order of the arrangement (T-369): its machine and the id
+/// the system reports for it (the same one as [`ScreenSpec::id`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenRef {
+    pub machine: Machine,
+    pub id: String,
+}
+
+impl ScreenRef {
+    pub fn new(machine: Machine, id: impl Into<String>) -> Self {
+        ScreenRef {
+            machine,
+            id: id.into(),
+        }
+    }
+}
+
 /// Where one desktop sits relative to the other (DECISIONS D18): on which side and with what
 /// alignment, without manual coordinates. The crossing edge is the stretch they share.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, PartialOrd, Ord)]
+///
+/// With `order` (T-369) the user decided the row by hand: every screen of both machines from
+/// left to right, in any order. Then each pair of neighbours of different machines is a crossing
+/// edge and `a_side` only says where the screens the order does not name go.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
 pub struct Arrangement {
     /// The side of B on which A is.
@@ -356,17 +378,64 @@ pub struct Arrangement {
     pub a_side: Side,
     #[serde(default)]
     pub align: Align,
+    /// The custom order, left to right; empty: the preset (`a_side`). A screen that is missing
+    /// now keeps its place for when it comes back.
+    #[serde(default)]
+    pub order: Vec<ScreenRef>,
 }
 
 impl Arrangement {
+    /// A preset: the two desktops side by side, without a custom order.
+    pub fn preset(a_side: Side, align: Align) -> Self {
+        Arrangement {
+            a_side,
+            align,
+            order: Vec::new(),
+        }
+    }
+
+    /// The user put the screens in an order of their own.
+    pub fn is_custom(&self) -> bool {
+        !self.order.is_empty()
+    }
+
     /// The same arrangement said with the sides swapped: if A was to the left of B, the one
     /// now called B (the former one) is still on the left, that is, the new A ends up on
-    /// the right. The alignment is symmetric and does not change.
+    /// the right. The alignment is symmetric and does not change, and neither does the order
+    /// of the screens: only the names of their machines.
     pub fn swapped(self) -> Self {
         Arrangement {
             a_side: self.a_side.opposite(),
             align: self.align,
+            order: self
+                .order
+                .into_iter()
+                .map(|r| ScreenRef {
+                    machine: r.machine.other(),
+                    ..r
+                })
+                .collect(),
         }
+    }
+
+    /// What makes the order invalid: a screen without id or named twice.
+    pub fn problem(&self) -> Option<String> {
+        let mut seen = BTreeSet::new();
+        for r in &self.order {
+            if r.id.trim().is_empty() {
+                return Some(format!(
+                    "a screen of machine {} in the order has no id",
+                    r.machine
+                ));
+            }
+            if !seen.insert((r.machine, r.id.as_str())) {
+                return Some(format!(
+                    "the screen `{}` of machine {} is twice in the order",
+                    r.id, r.machine
+                ));
+            }
+        }
+        None
     }
 }
 
@@ -441,6 +510,8 @@ pub enum ConfigError {
     UnnamedModule(Machine),
     #[error("{0}")]
     BadCable(String),
+    #[error("{0}")]
+    BadArrangement(String),
 }
 
 impl Desk {
@@ -452,6 +523,9 @@ impl Desk {
 
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.data.validate()?;
+        if let Some(problem) = self.arrangement.as_ref().and_then(Arrangement::problem) {
+            return Err(ConfigError::BadArrangement(problem));
+        }
         let mut seen = BTreeSet::new();
         for s in &self.screens {
             if s.id.trim().is_empty() {
@@ -588,6 +662,42 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_order_reads_from_toml_and_survives_swapping_sides() {
+        let desk = Desk::from_toml(
+            "[arrangement]\na_side = \"right\"\norder = [\n  { machine = \"b\", id = \"27\" },\n  \
+             { machine = \"a\", id = \"34\" },\n  { machine = \"a\", id = \"1\" },\n]",
+        )
+        .unwrap();
+        let arr = desk.arrangement.clone().unwrap();
+        assert!(arr.is_custom());
+        assert_eq!(
+            arr.order,
+            [
+                ScreenRef::new(Machine::B, "27"),
+                ScreenRef::new(Machine::A, "34"),
+                ScreenRef::new(Machine::A, "1"),
+            ]
+        );
+        // (The postcard trip is `tandem_proto::wire`'s property, with custom orders.)
+        // Swapping sides keeps the row: only the machine names change.
+        let swapped = desk.clone().swap_sides().arrangement.unwrap();
+        assert_eq!(swapped.order[0], ScreenRef::new(Machine::A, "27"));
+        assert_eq!(desk.clone().swap_sides().swap_sides(), desk);
+        // An old `[arrangement]` without `order` is the same preset as before.
+        let old = Desk::from_toml("[arrangement]\na_side = \"right\"").unwrap();
+        assert_eq!(
+            old.arrangement,
+            Some(Arrangement::preset(Side::Right, Align::Center))
+        );
+        assert!(matches!(
+            Desk::from_toml(
+                "[arrangement]\norder = [{ machine = \"a\", id = \"1\" }, { machine = \"a\", id = \"1\" }]"
+            ),
+            Err(ConfigError::BadArrangement(_))
+        ));
+    }
+
+    #[test]
     fn an_empty_desk_is_valid_and_puts_a_on_the_left() {
         let cfg = Config::from_toml("").unwrap();
         assert!(cfg.screens.is_empty());
@@ -662,6 +772,7 @@ mod tests {
             Some(Arrangement {
                 a_side: Side::Up,
                 align: Align::End,
+                ..Default::default()
             })
         );
         assert_eq!(cfg.scenes[0].name, "Work");
@@ -765,6 +876,7 @@ mod tests {
             arrangement: Some(Arrangement {
                 a_side: Side::Down,
                 align: Align::Start,
+                ..Default::default()
             }),
             scenes: vec![Scene::new("only", "Only A")],
             ..Config::default()
@@ -850,6 +962,7 @@ mod tests {
             arrangement: Some(Arrangement {
                 a_side: Side::Left,
                 align: Align::End,
+                ..Default::default()
             }),
             ..Config::default()
         };
@@ -859,7 +972,7 @@ mod tests {
         assert_eq!(swapped.machines.b.as_ref().unwrap().os, Os::MacOs);
         assert_eq!(swapped.screens[0].machine, Machine::B);
         // The Mac stays on the left: it is now B, so A (the PC) ends up on the right.
-        let arr = swapped.arrangement.unwrap();
+        let arr = swapped.arrangement.clone().unwrap();
         assert_eq!(arr.a_side, Side::Right);
         assert_eq!(arr.align, Align::End);
         assert_eq!(swapped.modules.get(Machine::B, "clipboard"), Some(false));

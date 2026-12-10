@@ -492,7 +492,9 @@ impl AgentConfig {
         // Spanish ids from before T-209: translated here and written back once, like the
         // pre-T-099 desk (the fingerprint of the old one no longer matches).
         cfg.legacy_renames = cfg.desk.migrate_legacy_ids();
-        cfg.legacy_desk = migrated.changed || cfg.legacy_renames.changed();
+        // The pairing "Work" stops putting its preset back over the user's arrangement (T-369).
+        let work = tandem_core::scene::migrate_work_layout(&mut cfg.desk);
+        cfg.legacy_desk = migrated.changed || cfg.legacy_renames.changed() || work;
         cfg.local_to_desk = migrated.local;
         // Already paired: the default scenes replace the modes (D6). It is a change by
         // this machine, with a new version: it is saved and reaches the other.
@@ -776,7 +778,7 @@ mod tests {
         assert_eq!(cfg.desk_origin, Some(Machine::B));
         assert_eq!(cfg.input.keyboard, Some(Machine::B));
         assert_eq!(cfg.desk.screens[0].machine, Machine::A);
-        assert_eq!(cfg.desk.arrangement.unwrap().a_side, Side::Right);
+        assert_eq!(cfg.desk.arrangement.as_ref().unwrap().a_side, Side::Right);
         // If by the keys this machine (the PC) is B, everything is flipped and keeps saying
         // the same: the Mac (now A) on the left.
         let b = cfg.with_side(Machine::B);

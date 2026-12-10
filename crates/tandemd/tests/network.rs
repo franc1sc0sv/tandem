@@ -748,6 +748,7 @@ async fn the_desk_changed_on_either_machine_reaches_the_other() {
     desk.arrangement = Some(tandem_core::Arrangement {
         a_side: Side::Right,
         align: tandem_core::Align::Center,
+        ..Default::default()
     });
     mac.agent.set_desk(desk.clone()).unwrap();
     until_desk(&pc, &desk).await;
@@ -808,6 +809,7 @@ async fn a_change_made_while_the_other_was_away_arrives_on_reconnect() {
     desk.arrangement = Some(tandem_core::Arrangement {
         a_side: Side::Right,
         align: tandem_core::Align::Center,
+        ..Default::default()
     });
     pc.agent.set_desk(desk.clone()).unwrap();
 
@@ -904,21 +906,27 @@ async fn desk_edits_from_either_ui_converge_and_the_other_gets_the_notice() {
     until_peer(&b.agent, paired("A", Some(Link::Usb4))).await;
     until_both_known(&a, &b).await;
 
-    // Editing on A (from its UI) is seen on B, live and in its file, with the notice.
+    // Editing on A (from its UI) is seen on B, live and in its file, with the notice. A custom
+    // order (T-369) travels whole and stays in B's `tandem.toml`.
     let arr = tandem_core::Arrangement {
         a_side: Side::Up,
         align: tandem_core::Align::End,
+        order: vec![
+            tandem_core::ScreenRef::new(Machine::B, "pc-1"),
+            tandem_core::ScreenRef::new(Machine::A, "34"),
+            tandem_core::ScreenRef::new(Machine::A, "builtin"),
+        ],
     };
     let Reply::Desk(edited) =
         a.ui.request(UiCommand::EditDesk {
-            patch: DeskPatch::Arrangement(Some(arr)),
+            patch: DeskPatch::Arrangement(Some(arr.clone())),
         })
         .await
         .unwrap()
     else {
         panic!("the edit did not return the desk");
     };
-    assert_eq!(edited.arrangement, Some(arr));
+    assert_eq!(edited.arrangement.as_ref(), Some(&arr));
     until_desk(&b, &edited).await;
     assert_eq!(saved(&b).desk.arrangement, Some(arr));
     let (by, rev, summary, _) = next_desk_changed(&mut b).await;

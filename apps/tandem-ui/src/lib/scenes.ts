@@ -111,5 +111,5 @@ export function problemOf(d: Draft, others: SceneView[]): Problem | null {
 /** The scene that is saved: what was edited on top of what it already had. A new one goes without an id: the agent gives it one. */
 export function sceneOf(d: Draft): SceneJson {
   const monitors = Object.entries(d.picks).flatMap(([monitor, p]) => (p === "keep" ? [] : [[monitor, p] as [string, Machine]]));
-  return { id: d.id ?? "", name: d.name.trim(), icon: d.base?.icon, monitors, layout: d.base?.layout ?? null, require_on: d.base?.require_on ?? null, shortcut: d.shortcut };
+  return { id: d.id ?? "", name: d.name.trim(), icon: d.base?.icon, monitors, layout: d.base?.layout ?? null, require_on: d.base?.require_on ?? null, ...(d.base?.both_on ? { both_on: true } : {}), shortcut: d.shortcut };
 }

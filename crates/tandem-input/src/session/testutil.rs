@@ -19,6 +19,7 @@ fn layout(mac: Vec<Screen>, pc: Vec<Screen>, a_side: Side) -> Layout {
             b: pc,
             a_side,
             align: None,
+            ..Default::default()
         },
         no_margin(),
     )

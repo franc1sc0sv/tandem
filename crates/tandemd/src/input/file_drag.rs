@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use tandem_core::Machine;
 use tandem_files::FilesError;
 use tandem_files::drag::{DragDetector, Upload};
 use tandem_files::drag_os::{PxRect, StripEdge};
@@ -48,6 +49,17 @@ pub fn edge_target(screens: &[Rect], facing: Side) -> Option<(PxRect, StripEdge)
     Some(((l, t, r - l, b - t), edge))
 }
 
+/// The detector strips of `me`: one per side that crosses to the other machine. A preset has
+/// one, on the box of its screens; a custom order (T-369) one per screen side with a neighbour
+/// of the other machine, so with the PC between two Mac screens each machine gets two.
+pub fn edge_targets(layout: &Layout, me: Machine) -> Vec<(PxRect, StripEdge)> {
+    layout
+        .crossing_edges(me)
+        .into_iter()
+        .filter_map(|(rect, side)| edge_target(&[rect], side))
+        .collect()
+}
+
 struct HookDetector(Arc<dyn FileDragBackend>);
 
 impl DragDetector for HookDetector {
@@ -76,16 +88,10 @@ async fn until(rx: &mut watch::Receiver<bool>, value: bool) -> bool {
 pub(super) async fn follow_edge(sh: Arc<Shared>, hook: Arc<dyn FileDragBackend>) {
     let mut layout = sh.layout.subscribe();
     loop {
-        let target = {
-            let l: &Layout = &layout.borrow_and_update();
-            l.facing(sh.me).and_then(|side| {
-                let rects: Vec<Rect> = l.screens(sh.me).iter().map(|s| s.rect).collect();
-                edge_target(&rects, side)
-            })
-        };
-        hook.set_edge(target);
+        let targets = edge_targets(&layout.borrow_and_update(), sh.me);
+        hook.set_edge(targets);
         if layout.changed().await.is_err() {
-            hook.set_edge(None);
+            hook.set_edge(Vec::new());
             return;
         }
     }
@@ -190,6 +196,41 @@ mod tests {
         assert_eq!(
             edge_target(&screens, Side::Left),
             Some(((0, 0, 3200, 1080), StripEdge::Left))
+        );
+    }
+
+    #[test]
+    fn with_the_pc_between_two_mac_screens_each_crossing_side_gets_a_strip() {
+        use tandem_input::geometry::{Arrangement, LayoutOptions, Screen, ScreenId};
+        // [A1, B, A2] (T-369): the Mac's screens stacked in macOS, the PC between them.
+        let mon = |id: &str, x, y, w, h| Screen::new(id.into(), rect(x, y, w, h), 1.0);
+        let order = [(Machine::A, "a1"), (Machine::B, "pc"), (Machine::A, "a2")];
+        let layout = Layout::compute(
+            &Arrangement {
+                a: vec![mon("a1", 0, 0, 1920, 1080), mon("a2", 0, 1080, 1920, 1080)],
+                b: vec![mon("pc", 0, 0, 2560, 1440)],
+                order: order
+                    .iter()
+                    .map(|(m, id)| (*m, ScreenId::from(*id)))
+                    .collect(),
+                ..Arrangement::default()
+            },
+            LayoutOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            edge_targets(&layout, Machine::A),
+            [
+                ((0, 0, 1920, 1080), StripEdge::Right),
+                ((0, 1080, 1920, 1080), StripEdge::Left),
+            ]
+        );
+        assert_eq!(
+            edge_targets(&layout, Machine::B),
+            [
+                ((0, 0, 2560, 1440), StripEdge::Left),
+                ((0, 0, 2560, 1440), StripEdge::Right),
+            ]
         );
     }
 

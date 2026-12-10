@@ -16,7 +16,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tandem_core::{
     Align, Arrangement, BuiltinMode, Config, DeskPatch, InputPrefs, Machine, MonitorInput, Scene,
-    Shortcuts, Side, State, Step,
+    ScreenRef, Shortcuts, Side, State, Step,
 };
 use tandem_proto::{
     AgentToUi, Capabilities, Connection, CursorSample, Degraded, DeskCapabilities, Disconnected,
@@ -885,6 +885,9 @@ pub enum Action {
     SetArrangement {
         a_side: Side,
         align: Align,
+        /// The custom order of the screens (T-369); empty or missing: the preset.
+        #[serde(default)]
+        order: Vec<ScreenRef>,
     },
     /// Turn a module of `machine` on or off (T-098); `module` is the desk's id.
     SetModule {
@@ -1042,8 +1045,16 @@ impl From<Action> for UiCommand {
             Action::SetWol { mac } => UiCommand::SetWol { mac },
             Action::GetSetup => UiCommand::GetSetup,
             Action::UpdatePeer { version } => UiCommand::UpdatePeer { version },
-            Action::SetArrangement { a_side, align } => UiCommand::EditDesk {
-                patch: DeskPatch::Arrangement(Some(Arrangement { a_side, align })),
+            Action::SetArrangement {
+                a_side,
+                align,
+                order,
+            } => UiCommand::EditDesk {
+                patch: DeskPatch::Arrangement(Some(Arrangement {
+                    a_side,
+                    align,
+                    order,
+                })),
             },
             Action::SetModule {
                 machine,
@@ -2094,6 +2105,7 @@ mac = "aa:bb:cc:dd:ee:ff"
         desk.arrangement = Some(tandem_core::Arrangement {
             a_side: tandem_core::Side::Right,
             align: tandem_core::Align::Center,
+            ..Default::default()
         });
         a.agent.set_desk(desk.clone()).unwrap();
         let moved = |s: &Snapshot| matches!(s, Snapshot::Connected { desk: d, .. } if *d == desk);
@@ -3047,7 +3059,8 @@ mac = "aa:bb:cc:dd:ee:ff"
             UiCommand::EditDesk {
                 patch: DeskPatch::Arrangement(Some(Arrangement {
                     a_side: Side::Up,
-                    align: Align::End
+                    align: Align::End,
+                    ..Default::default()
                 }))
             }
         );

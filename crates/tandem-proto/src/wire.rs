@@ -52,7 +52,9 @@ impl From<&Step> for StepWire {
                 monitor: monitor.clone(),
                 machine: *machine,
             },
-            Step::Arrange { layout } => StepWire::Arrange { layout: *layout },
+            Step::Arrange { layout } => StepWire::Arrange {
+                layout: layout.clone(),
+            },
             Step::Geometry => StepWire::Geometry,
             Step::DisplayOn { monitor, machine } => StepWire::DisplayOn {
                 monitor: monitor.clone(),
@@ -178,8 +180,24 @@ mod tests {
             (
                 proptest::sample::select(Side::ALL.to_vec()),
                 proptest::sample::select(Align::ALL.to_vec()),
+                // A custom order (T-369): some screens of both machines, each one once.
+                proptest::collection::btree_set((any::<bool>(), 0u8..4), 0..5),
             )
-                .prop_map(|(a_side, align)| Arrangement { a_side, align }),
+                .prop_map(|(a_side, align, order)| Arrangement {
+                    a_side,
+                    align,
+                    order: order
+                        .into_iter()
+                        .map(|(a, n)| {
+                            let m = if a {
+                                tandem_core::Machine::A
+                            } else {
+                                tandem_core::Machine::B
+                            };
+                            tandem_core::ScreenRef::new(m, format!("s{n}"))
+                        })
+                        .collect(),
+                }),
         )
     }
 

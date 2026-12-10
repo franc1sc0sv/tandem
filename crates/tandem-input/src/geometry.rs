@@ -169,6 +169,9 @@ pub struct Arrangement {
     /// declared arrangement): the whole edge of each one crosses and the position goes as a fraction
     /// of the length.
     pub align: Option<Align>,
+    /// The custom order of the row, left to right (T-369); empty: `a_side`. With it, each
+    /// pair of neighbours of different machines is a crossing edge, between those two screens.
+    pub order: Vec<(Machine, ScreenId)>,
 }
 
 /// The stretch shared over an edge of length `mine` facing one of length `theirs` (both
@@ -201,11 +204,24 @@ struct Facing {
     edge: Vec<Segment>,
 }
 
+/// With a custom order (T-369): one side of one of this machine's screens that touches a
+/// screen of the other machine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Bridge {
+    screen: usize,
+    side: Side,
+    /// The screen of the other machine, which it enters through the opposite side.
+    to: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct MachineLayout {
     screens: Vec<Screen>,
     /// `None` if either has no screens: there is nowhere to cross to.
     side: Option<Facing>,
+    /// With a custom order, the crossings go screen to screen, through these; empty: through
+    /// `side`, as one desktop.
+    bridges: Vec<Bridge>,
 }
 
 impl MachineLayout {
@@ -275,6 +291,10 @@ impl Layout {
             }
         }
 
+        if !arr.order.is_empty() {
+            return Ok(Self::custom(arr, opts));
+        }
+
         // A, on one side of B, faces the other.
         let a_facing = (!arr.a.is_empty() && !arr.b.is_empty()).then(|| arr.a_side.opposite());
 
@@ -283,7 +303,11 @@ impl Layout {
                 facing,
                 edge: exposed_edge(&screens, facing),
             });
-            MachineLayout { screens, side }
+            MachineLayout {
+                screens,
+                side,
+                bridges: Vec::new(),
+            }
         };
 
         Ok(Self {
@@ -293,6 +317,62 @@ impl Layout {
             b: build(arr.b.clone(), a_facing.map(Side::opposite)),
             elsewhere: [false; 2],
         })
+    }
+
+    /// The custom order (T-369): the screens in a row, left to right; each pair of neighbours
+    /// of different machines is a crossing edge between those two screens. Moving between
+    /// screens of the same machine is the system's business (its own arrangement).
+    fn custom(arr: &Arrangement, opts: LayoutOptions) -> Self {
+        let row = row(arr);
+        let mut bridges: [Vec<Bridge>; 2] = [Vec::new(), Vec::new()];
+        for pair in row.windows(2) {
+            let [(lm, l), (rm, r)] = [pair[0], pair[1]];
+            if lm == rm {
+                continue;
+            }
+            bridges[lm as usize].push(Bridge {
+                screen: l,
+                side: Side::Right,
+                to: r,
+            });
+            bridges[rm as usize].push(Bridge {
+                screen: r,
+                side: Side::Left,
+                to: l,
+            });
+        }
+        let [bridges_a, bridges_b] = bridges;
+        let build = |screens: Vec<Screen>, bridges: Vec<Bridge>| {
+            // What `facing` says (the crossing test, the file-drag strip): the side of the first
+            // crossing, with the screens that cross through it.
+            let side = bridges.first().map(|first| Facing {
+                facing: first.side,
+                edge: bridges
+                    .iter()
+                    .filter(|b| b.side == first.side)
+                    .map(|b| {
+                        let (t0, t1) = span(&screens[b.screen].rect, b.side);
+                        Segment {
+                            screen: b.screen,
+                            t0,
+                            t1,
+                        }
+                    })
+                    .collect(),
+            });
+            MachineLayout {
+                screens,
+                side,
+                bridges,
+            }
+        };
+        Self {
+            opts,
+            align: arr.align,
+            a: build(arr.a.clone(), bridges_a),
+            b: build(arr.b.clone(), bridges_b),
+            elsewhere: [false; 2],
+        }
     }
 
     /// Every screen of `machine` shows the other machine: it is not that its screens are not
@@ -350,23 +430,75 @@ impl Layout {
     /// the cursor moves to another local screen or stays against the edge of the current one, as
     /// the system does. Without screens it returns `pos` as is.
     pub fn step(&self, machine: Machine, pos: Point, dx: f64, dy: f64) -> Motion {
+        self.step_inner(machine, pos, dx, dy, true).0
+    }
+
+    /// Like [`Layout::step`], with the side of `machine` the cursor left through when it
+    /// crosses: with a custom order a machine can face the other on both sides (T-369).
+    pub fn step_edge(
+        &self,
+        machine: Machine,
+        pos: Point,
+        dx: f64,
+        dy: f64,
+    ) -> (Motion, Option<Side>) {
         self.step_inner(machine, pos, dx, dy, true)
+    }
+
+    /// Where `machine` can cross to the other: each rectangle and the side of it that leads
+    /// there. A preset gives the box of all its screens and the side facing the other; a custom
+    /// order, each screen with a neighbour of the other machine and the side it touches it on.
+    pub fn crossing_edges(&self, machine: Machine) -> Vec<(Rect, Side)> {
+        let ml = self.machine(machine);
+        if !ml.bridges.is_empty() {
+            let mut out: Vec<(Rect, Side)> = Vec::new();
+            for b in &ml.bridges {
+                let edge = (ml.screens[b.screen].rect, b.side);
+                if !out.contains(&edge) {
+                    out.push(edge);
+                }
+            }
+            return out;
+        }
+        let (Some(side), Some(first)) = (ml.side.as_ref(), ml.screens.first()) else {
+            return Vec::new();
+        };
+        let r = ml.screens.iter().skip(1).fold(first.rect, |acc, s| {
+            let (l, t) = (acc.x.min(s.rect.x), acc.y.min(s.rect.y));
+            let right = (acc.right()).max(s.rect.right());
+            let bottom = (acc.bottom()).max(s.rect.bottom());
+            // The box of screens that already exist: it fits in the same integer range.
+            Rect::new(
+                l,
+                t,
+                (right - f64::from(l)) as u32,
+                (bottom - f64::from(t)) as u32,
+            )
+        });
+        vec![(r, side.facing)]
     }
 
     /// Like [`Layout::step`], without ever crossing to the other machine: the locked cursor
     /// (the server's shortcut) stays against the edge.
     pub fn step_within(&self, machine: Machine, pos: Point, dx: f64, dy: f64) -> Point {
-        match self.step_inner(machine, pos, dx, dy, false) {
+        match self.step_inner(machine, pos, dx, dy, false).0 {
             Motion::Local(p) => p,
             // `step_inner` without a crossing returns nothing else.
             Motion::Cross { .. } => pos,
         }
     }
 
-    fn step_inner(&self, machine: Machine, pos: Point, dx: f64, dy: f64, cross: bool) -> Motion {
+    fn step_inner(
+        &self,
+        machine: Machine,
+        pos: Point,
+        dx: f64,
+        dy: f64,
+        cross: bool,
+    ) -> (Motion, Option<Side>) {
         let ml = self.machine(machine);
         let Some(cur) = self.screen_index(machine, pos) else {
-            return Motion::Local(pos);
+            return (Motion::Local(pos), None);
         };
         let screen = &ml.screens[cur];
         // From outside any screen (geometry just changed) it starts from the
@@ -374,12 +506,12 @@ impl Layout {
         let pos = screen.rect.clamp(pos);
         let target = Point::new(pos.x + dx, pos.y + dy);
         if ml.screens.iter().any(|s| s.rect.contains(target)) {
-            return Motion::Local(target);
+            return (Motion::Local(target), None);
         }
-        if cross && let Some(cross) = self.crossing(machine, cur, pos, dx, dy) {
-            return cross;
+        if cross && let Some((motion, side)) = self.crossing(machine, cur, pos, dx, dy) {
+            return (motion, Some(side));
         }
-        Motion::Local(screen.rect.clamp(target))
+        (Motion::Local(screen.rect.clamp(target)), None)
     }
 
     fn crossing(
@@ -389,32 +521,13 @@ impl Layout {
         pos: Point,
         dx: f64,
         dy: f64,
-    ) -> Option<Motion> {
+    ) -> Option<(Motion, Side)> {
         let ml = self.machine(machine);
-        let side = ml.side.as_ref()?;
-        let rect = ml.screens[cur].rect;
-        // If the movement passes the edge that faces the other: what part of the movement
-        // is needed to touch it.
-        let t = match side.facing {
-            Side::Right if dx > 0.0 && pos.x + dx >= rect.right() => (rect.right() - pos.x) / dx,
-            Side::Left if dx < 0.0 && pos.x + dx < rect.left() => (rect.left() - pos.x) / dx,
-            Side::Down if dy > 0.0 && pos.y + dy >= rect.bottom() => (rect.bottom() - pos.y) / dy,
-            Side::Up if dy < 0.0 && pos.y + dy < rect.top() => (rect.top() - pos.y) / dy,
-            _ => return None,
-        };
-        let t = t.clamp(0.0, 1.0);
-        // Where, along the edge, the trajectory touches it.
-        let hit = if side.facing.is_vertical_edge() {
-            pos.y + dy * t
-        } else {
-            pos.x + dx * t
-        };
-
-        let margin = self.opts.corner_margin * ml.screens[cur].scale;
-        let (lo, hi) = span(&rect, side.facing);
-        if hit < lo + margin || hit >= hi - margin {
-            return None;
+        if !ml.bridges.is_empty() {
+            return self.cross_bridge(machine, cur, pos, dx, dy);
         }
+        let side = ml.side.as_ref()?;
+        let hit = self.hit(machine, cur, pos, dx, dy, side.facing)?;
         // Without alignment it is measured in native units (fraction of the length); with alignment,
         // in logical points (the same distance on both).
         let logical = self.align.is_some();
@@ -445,7 +558,93 @@ impl Layout {
             }
         };
         let pos = self.land(to, at, logical)?;
-        Some(Motion::Cross { to, pos })
+        Some((Motion::Cross { to, pos }, side.facing))
+    }
+
+    /// Where, along the `side` edge of screen `cur`, the movement leaves it; `None` if it does not
+    /// leave through that side or leaves through the corner margin.
+    fn hit(
+        &self,
+        machine: Machine,
+        cur: usize,
+        pos: Point,
+        dx: f64,
+        dy: f64,
+        side: Side,
+    ) -> Option<f64> {
+        let screen = &self.machine(machine).screens[cur];
+        let rect = screen.rect;
+        // If the movement passes the edge: what part of the movement is needed to touch it.
+        let t = match side {
+            Side::Right if dx > 0.0 && pos.x + dx >= rect.right() => (rect.right() - pos.x) / dx,
+            Side::Left if dx < 0.0 && pos.x + dx < rect.left() => (rect.left() - pos.x) / dx,
+            Side::Down if dy > 0.0 && pos.y + dy >= rect.bottom() => (rect.bottom() - pos.y) / dy,
+            Side::Up if dy < 0.0 && pos.y + dy < rect.top() => (rect.top() - pos.y) / dy,
+            _ => return None,
+        };
+        let t = t.clamp(0.0, 1.0);
+        // Where, along the edge, the trajectory touches it.
+        let hit = if side.is_vertical_edge() {
+            pos.y + dy * t
+        } else {
+            pos.x + dx * t
+        };
+        let margin = self.opts.corner_margin * screen.scale;
+        let (lo, hi) = span(&rect, side);
+        (hit >= lo + margin && hit < hi - margin).then_some(hit)
+    }
+
+    /// The crossing with a custom order: from screen `cur` to the neighbour of the other
+    /// machine on the side it leaves through. Without alignment, at the same fraction of the
+    /// edge; with one, at the same distance in logical points from the aligned start, and only
+    /// over the stretch both screens share.
+    fn cross_bridge(
+        &self,
+        machine: Machine,
+        cur: usize,
+        pos: Point,
+        dx: f64,
+        dy: f64,
+    ) -> Option<(Motion, Side)> {
+        let ml = self.machine(machine);
+        let to = machine.other();
+        let screen = &ml.screens[cur];
+        for b in ml.bridges.iter().filter(|b| b.screen == cur) {
+            let Some(hit) = self.hit(machine, cur, pos, dx, dy, b.side) else {
+                continue;
+            };
+            let target = &self.machine(to).screens[b.to];
+            let (lo, hi) = span(&screen.rect, b.side);
+            let enter = b.side.opposite();
+            let (tlo, thi) = span(&target.rect, enter);
+            let at = match self.align {
+                None => tlo + (hit - lo) / (hi - lo) * (thi - tlo),
+                Some(align) => {
+                    let mine = (hi - lo) / screen.scale;
+                    let theirs = (thi - tlo) / target.scale;
+                    let off = (hit - lo) / screen.scale - (mine - theirs) * align.factor();
+                    if off < 0.0 || off >= theirs {
+                        continue;
+                    }
+                    tlo + off * target.scale
+                }
+            };
+            let rect = target.rect;
+            let p = match enter {
+                Side::Left => Point::new(rect.left(), at),
+                Side::Right => Point::new(rect.right() - 1.0, at),
+                Side::Up => Point::new(at, rect.top()),
+                Side::Down => Point::new(at, rect.bottom() - 1.0),
+            };
+            return Some((
+                Motion::Cross {
+                    to,
+                    pos: rect.clamp(p),
+                },
+                b.side,
+            ));
+        }
+        None
     }
 
     /// Point of `machine`'s edge that is `at` from its start, measured as in
@@ -497,6 +696,50 @@ impl Layout {
                     .map(|(i, _)| i)
             })
     }
+}
+
+/// The row of a custom order: (machine, index of its screen), left to right. The order's
+/// screens that are not here now are skipped and keep their place for when they come back.
+/// One the order does not name goes right after the last one of its machine; a machine the
+/// order does not name at all goes on its side of the preset (`a_side`), in native order.
+fn row(arr: &Arrangement) -> Vec<(Machine, usize)> {
+    let of = |m: Machine| match m {
+        Machine::A => &arr.a,
+        Machine::B => &arr.b,
+    };
+    let mut row: Vec<(Machine, usize)> = Vec::new();
+    for (m, id) in &arr.order {
+        if let Some(i) = of(*m).iter().position(|s| &s.id == id)
+            && !row.contains(&(*m, i))
+        {
+            row.push((*m, i));
+        }
+    }
+    for m in Machine::ALL {
+        let screens = of(m);
+        let mut rest: Vec<usize> = (0..screens.len())
+            .filter(|i| !row.contains(&(m, *i)))
+            .collect();
+        rest.sort_by(|&i, &j| {
+            let (a, b) = (&screens[i].rect, &screens[j].rect);
+            a.left()
+                .total_cmp(&b.left())
+                .then(a.top().total_cmp(&b.top()))
+        });
+        let first = matches!(arr.a_side, Side::Left | Side::Up) == (m == Machine::A);
+        let mut front = 0;
+        for i in rest {
+            match row.iter().rposition(|(rm, _)| *rm == m) {
+                Some(p) => row.insert(p + 1, (m, i)),
+                None if first => {
+                    row.insert(front, (m, i));
+                    front += 1;
+                }
+                None => row.push((m, i)),
+            }
+        }
+    }
+    row
 }
 
 /// Stretches of the `facing` side of each screen that do not touch another local screen.
@@ -574,6 +817,7 @@ mod tests {
             b: pc,
             a_side,
             align: None,
+            ..Default::default()
         }
     }
 
@@ -586,6 +830,255 @@ mod tests {
         let mac = vec![mon("m32", 3440, 0, 1920, 1080, 1.0)];
         let pc = vec![mon("m34", 0, 0, 3440, 1440, 1.0)];
         Layout::compute(&arr(mac, pc, Side::Right), opts).unwrap()
+    }
+
+    fn ord(order: &[(Machine, &str)]) -> Vec<(Machine, ScreenId)> {
+        order.iter().map(|(m, id)| (*m, (*id).into())).collect()
+    }
+
+    fn custom(mac: Vec<Screen>, pc: Vec<Screen>, order: &[(Machine, &str)]) -> Layout {
+        Layout::compute(
+            &Arrangement {
+                order: ord(order),
+                ..arr(mac, pc, Side::Left)
+            },
+            no_margin(),
+        )
+        .unwrap()
+    }
+
+    /// The Mac with the 34" to the left of its built-in display (as macOS has them); the PC
+    /// with one 27" screen.
+    fn mac_34_then_laptop() -> Vec<Screen> {
+        vec![mon("34", -3440, 0, 3440, 1440, 1.0), laptop(0, 0)]
+    }
+
+    fn pc_27() -> Vec<Screen> {
+        vec![mon("27", 0, 0, 2560, 1440, 1.0)]
+    }
+
+    #[test]
+    fn reversed_mac_screens_cross_through_the_screen_the_user_put_next_to_the_pc() {
+        // The preset (A on the left) puts the PC after the built-in display; the user has the
+        // PC on the other side, next to the 34" (T-369).
+        let preset =
+            Layout::compute(&arr(mac_34_then_laptop(), pc_27(), Side::Left), no_margin()).unwrap();
+        assert!(matches!(
+            preset.step(Machine::A, Point::new(1500.0, 500.0), 30.0, 0.0),
+            Motion::Cross { to: Machine::B, .. }
+        ));
+        let l = custom(
+            mac_34_then_laptop(),
+            pc_27(),
+            &[
+                (Machine::B, "27"),
+                (Machine::A, "34"),
+                (Machine::A, "laptop"),
+            ],
+        );
+        assert_eq!(l.facing(Machine::B), Some(Side::Right));
+        assert_eq!(l.facing(Machine::A), Some(Side::Left));
+        // From the PC's right edge into the 34"'s left edge, at the same fraction of its height.
+        assert_eq!(
+            l.step(Machine::B, Point::new(2550.0, 720.0), 20.0, 0.0),
+            Motion::Cross {
+                to: Machine::A,
+                pos: Point::new(-3440.0, 720.0)
+            }
+        );
+        // And back from the 34"'s left edge.
+        assert_eq!(
+            l.step(Machine::A, Point::new(-3430.0, 360.0), -20.0, 0.0),
+            Motion::Cross {
+                to: Machine::B,
+                pos: Point::new(2559.0, 360.0)
+            }
+        );
+        // The built-in display's right edge no longer leads anywhere, nor does the PC's left.
+        assert_eq!(
+            l.step(Machine::A, Point::new(1500.0, 500.0), 30.0, 0.0),
+            Motion::Local(Point::new(1511.0, 500.0))
+        );
+        assert!(matches!(
+            l.step(Machine::B, Point::new(5.0, 500.0), -30.0, 0.0),
+            Motion::Local(_)
+        ));
+    }
+
+    #[test]
+    fn a_screen_between_the_others_crosses_on_both_sides() {
+        // The PC's two screens stacked in Windows, the Mac between them on the desk.
+        let pc = vec![
+            mon("top", 0, 0, 1920, 1080, 1.0),
+            mon("bottom", 0, 1080, 1920, 1080, 1.0),
+        ];
+        let l = custom(
+            vec![laptop(0, 0)],
+            pc,
+            &[
+                (Machine::B, "top"),
+                (Machine::A, "laptop"),
+                (Machine::B, "bottom"),
+            ],
+        );
+        let cross = |m, p: Point, dx| match l.step(m, p, dx, 0.0) {
+            Motion::Cross { to, pos } => Some((to, pos)),
+            Motion::Local(_) => None,
+        };
+        assert_eq!(
+            cross(Machine::B, Point::new(1910.0, 540.0), 20.0),
+            Some((Machine::A, Point::new(0.0, 491.0)))
+        );
+        assert_eq!(
+            cross(Machine::A, Point::new(1500.0, 491.0), 20.0),
+            Some((Machine::B, Point::new(0.0, 1620.0)))
+        );
+        assert_eq!(
+            cross(Machine::B, Point::new(10.0, 1620.0), -20.0),
+            Some((Machine::A, Point::new(1511.0, 491.0)))
+        );
+        assert_eq!(
+            cross(Machine::A, Point::new(5.0, 491.0), -20.0),
+            Some((Machine::B, Point::new(1919.0, 540.0)))
+        );
+        // The top screen's left and the bottom one's right lead nowhere.
+        assert_eq!(cross(Machine::B, Point::new(5.0, 500.0), -20.0), None);
+        assert_eq!(cross(Machine::B, Point::new(1910.0, 1600.0), 20.0), None);
+    }
+
+    #[test]
+    fn a_machine_on_both_sides_of_the_other_says_which_side_each_crossing_used() {
+        // [A1, B, A2]: the Mac's two screens stacked in macOS, the PC between them on the desk.
+        let mac = vec![
+            mon("a1", 0, 0, 1920, 1080, 1.0),
+            mon("a2", 0, 1080, 1920, 1080, 1.0),
+        ];
+        let l = custom(
+            mac,
+            pc_27(),
+            &[(Machine::A, "a1"), (Machine::B, "27"), (Machine::A, "a2")],
+        );
+        let side = |m, p: Point, dx| l.step_edge(m, p, dx, 0.0).1;
+        assert_eq!(
+            side(Machine::A, Point::new(1910.0, 500.0), 20.0),
+            Some(Side::Right)
+        );
+        assert_eq!(
+            side(Machine::A, Point::new(5.0, 1500.0), -20.0),
+            Some(Side::Left)
+        );
+        assert_eq!(
+            side(Machine::B, Point::new(5.0, 700.0), -20.0),
+            Some(Side::Left)
+        );
+        assert_eq!(
+            side(Machine::B, Point::new(2550.0, 700.0), 20.0),
+            Some(Side::Right)
+        );
+        // Staying on the machine says no side.
+        assert_eq!(side(Machine::A, Point::new(5.0, 500.0), -20.0), None);
+        // Each side with a neighbour is an edge (the file-drag strips).
+        assert_eq!(
+            l.crossing_edges(Machine::A),
+            [
+                (Rect::new(0, 0, 1920, 1080), Side::Right),
+                (Rect::new(0, 1080, 1920, 1080), Side::Left),
+            ]
+        );
+        assert_eq!(
+            l.crossing_edges(Machine::B),
+            [
+                (Rect::new(0, 0, 2560, 1440), Side::Left),
+                (Rect::new(0, 0, 2560, 1440), Side::Right),
+            ]
+        );
+        // A preset: the box of the machine's screens, on the side facing the other.
+        let preset =
+            Layout::compute(&arr(mac_34_then_laptop(), pc_27(), Side::Left), no_margin()).unwrap();
+        assert_eq!(
+            preset.crossing_edges(Machine::A),
+            [(Rect::new(-3440, 0, 4952, 1440), Side::Right)]
+        );
+    }
+
+    #[test]
+    fn a_screen_that_is_gone_keeps_its_slot_and_comes_back_to_it() {
+        let order = [
+            (Machine::B, "27"),
+            (Machine::A, "34"),
+            (Machine::A, "laptop"),
+        ];
+        // Without the 34", the PC touches the next one in the order: the built-in display.
+        let l = custom(vec![laptop(0, 0)], pc_27(), &order);
+        assert!(matches!(
+            l.step(Machine::B, Point::new(2550.0, 500.0), 20.0, 0.0),
+            Motion::Cross { to: Machine::A, pos } if pos.x == 0.0
+        ));
+        // Back again: the 34" is between them once more.
+        let l = custom(mac_34_then_laptop(), pc_27(), &order);
+        assert!(matches!(
+            l.step(Machine::B, Point::new(2550.0, 500.0), 20.0, 0.0),
+            Motion::Cross { to: Machine::A, pos } if pos.x == -3440.0
+        ));
+    }
+
+    #[test]
+    fn a_screen_the_order_does_not_name_joins_its_machine() {
+        // A new screen of the Mac goes after the last of its machine.
+        let l = custom(
+            mac_34_then_laptop(),
+            pc_27(),
+            &[(Machine::B, "27"), (Machine::A, "34")],
+        );
+        assert!(matches!(
+            l.step(Machine::B, Point::new(2550.0, 500.0), 20.0, 0.0),
+            Motion::Cross { to: Machine::A, pos } if pos.x == -3440.0
+        ));
+        // A machine the order does not name at all goes on its side of the preset: A on the
+        // left, so the PC after the Mac, and the 34" after the built-in display.
+        let l = custom(mac_34_then_laptop(), pc_27(), &[(Machine::A, "laptop")]);
+        assert_eq!(l.facing(Machine::B), Some(Side::Left));
+        assert!(matches!(
+            l.step(Machine::B, Point::new(5.0, 500.0), -20.0, 0.0),
+            Motion::Cross { to: Machine::A, pos } if pos.x == -1.0
+        ));
+    }
+
+    #[test]
+    fn with_an_alignment_the_neighbours_share_the_aligned_stretch() {
+        // The built-in display (982 high) next to a 34" (1440 high), aligned at the bottom.
+        let l = Layout::compute(
+            &Arrangement {
+                order: ord(&[(Machine::A, "laptop"), (Machine::B, "34")]),
+                align: Some(Align::End),
+                ..arr(
+                    vec![laptop(0, 0)],
+                    vec![mon("34", 0, 0, 3440, 1440, 1.0)],
+                    Side::Left,
+                )
+            },
+            no_margin(),
+        )
+        .unwrap();
+        // The top of the 34" has no Mac next to it.
+        assert_eq!(
+            l.step(Machine::B, Point::new(5.0, 100.0), -20.0, 0.0),
+            Motion::Local(Point::new(0.0, 100.0))
+        );
+        assert_eq!(
+            l.step(Machine::B, Point::new(5.0, 1000.0), -20.0, 0.0),
+            Motion::Cross {
+                to: Machine::A,
+                pos: Point::new(1511.0, 542.0)
+            }
+        );
+        assert_eq!(
+            l.step(Machine::A, Point::new(1500.0, 0.0), 20.0, 0.0),
+            Motion::Cross {
+                to: Machine::B,
+                pos: Point::new(0.0, 458.0)
+            }
+        );
     }
 
     #[test]
@@ -889,6 +1382,7 @@ mod tests {
                         b: vec![Screen::new("b".into(), b_rect, 1.0)],
                         a_side,
                         align: Some(align),
+                        ..Default::default()
                     },
                     no_margin(),
                 )
@@ -963,6 +1457,7 @@ mod tests {
                 b: vec![mon("4k", 0, 0, 3840, 2160, 1.5)],
                 a_side: Side::Right,
                 align: Some(Align::Center),
+                ..Default::default()
             },
             no_margin(),
         )

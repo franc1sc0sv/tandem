@@ -704,6 +704,7 @@ async fn an_arrangement_edited_on_one_machine_reaches_the_other_by_desk() {
     desk.arrangement = Some(tandem_core::Arrangement {
         a_side: Side::Right,
         align: tandem_core::Align::Center,
+        ..Default::default()
     });
     pc.agent.set_desk(desk.clone()).unwrap();
     let mut mac_desk = mac.agent.subscribe_desk();
@@ -1948,7 +1949,7 @@ mod file_drag {
     #[derive(Clone, Default)]
     struct Hook {
         probe: DragProbe,
-        edge: Arc<Mutex<Option<(PxRect, StripEdge)>>>,
+        edge: Arc<Mutex<Vec<(PxRect, StripEdge)>>>,
         finished: Arc<Mutex<u32>>,
         /// Holds the copy of the file with that name until it is opened.
         gate: Option<(String, Arc<Notify>)>,
@@ -1959,8 +1960,8 @@ mod file_drag {
             tandem_files::drag::DragDetector::file_drag(&self.probe)
         }
 
-        fn set_edge(&self, edge: Option<(PxRect, StripEdge)>) {
-            *self.edge.lock().unwrap() = edge;
+        fn set_edge(&self, edges: Vec<(PxRect, StripEdge)>) {
+            *self.edge.lock().unwrap() = edges;
         }
 
         fn upload<'a>(
@@ -2213,7 +2214,7 @@ mod file_drag {
         let mut r = rig(None).await;
         // The detector's strip is left on the edge facing the Mac.
         within(async {
-            while *r.hook.edge.lock().unwrap() != Some(((0, 0, 3440, 1440), StripEdge::Left)) {
+            while *r.hook.edge.lock().unwrap() != [((0, 0, 3440, 1440), StripEdge::Left)] {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

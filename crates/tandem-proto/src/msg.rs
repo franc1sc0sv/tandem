@@ -1342,18 +1342,16 @@ pub(crate) mod samples {
             arrangement: Some(Arrangement {
                 a_side: Side::Up,
                 align: Align::End,
+                ..Default::default()
             }),
-            scenes: tandem_core::default_scenes(
-                &tandem_core::Machines {
-                    a: Some(MachineInfo::new(Machine::A, tandem_core::Os::MacOs, None)),
-                    b: Some(MachineInfo::new(
-                        Machine::B,
-                        tandem_core::Os::Windows,
-                        Some("DESK".into()),
-                    )),
-                },
-                None,
-            ),
+            scenes: tandem_core::default_scenes(&tandem_core::Machines {
+                a: Some(MachineInfo::new(Machine::A, tandem_core::Os::MacOs, None)),
+                b: Some(MachineInfo::new(
+                    Machine::B,
+                    tandem_core::Os::Windows,
+                    Some("DESK".into()),
+                )),
+            }),
             ..Config::default()
         }
     }
@@ -2149,13 +2147,14 @@ pub(crate) mod samples {
             DeskPatch::Arrangement(Some(Arrangement {
                 a_side: Side::Down,
                 align: Align::Start,
+                ..Default::default()
             })),
             DeskPatch::Screens {
                 machine: Machine::A,
                 screens: desk().screens,
             },
             DeskPatch::Scenes(desk().scenes),
-            DeskPatch::AddScene(tandem_core::default_scenes(&desk().machines, None).remove(2)),
+            DeskPatch::AddScene(tandem_core::default_scenes(&desk().machines).remove(2)),
             DeskPatch::EditScene(tandem_core::Scene {
                 monitors: vec![("lc34g55t-0a1b2c3d".into(), Machine::A)],
                 require_on: Some(Machine::A),

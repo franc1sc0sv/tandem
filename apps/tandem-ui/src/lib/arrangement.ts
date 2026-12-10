@@ -11,6 +11,12 @@ export type { Align, Side };
 export interface Arrangement {
   aSide: Side;
   align: Align;
+  /**
+   * The custom order (T-369): the ids of the screens (`a:<id>`, `b:<id>`) left to right, as the
+   * user dragged them. Missing or empty: the preset (`aSide`). Screens that are gone keep
+   * their place here.
+   */
+  order?: string[];
 }
 
 /** Without a declared arrangement: A to the left of B, centered (`tandem_core::Arrangement`). */
@@ -120,7 +126,10 @@ export interface DrawOptions {
 
 export interface Drawing {
   boxes: Box[];
+  /** The first crossing edge (the only one of a preset). */
   edge: Edge | null;
+  /** Every crossing edge: a custom order can have one per pair of neighbours of different machines. */
+  edges: Edge[];
   /** Canvas aspect ratio (width / height). */
   aspect: number;
 }
@@ -161,6 +170,7 @@ function desktopOf(screens: LayoutScreen[], m: Machine): Desktop | null {
  * with contiguous screens is what the engine measures.
  */
 export function draw(layout: LayoutView, opts: DrawOptions = {}): Drawing {
+  if (isCustom(layout.arrangement)) return drawRow(layout, opts);
   const { screens, arrangement } = layout;
   const VIEW = opts.view ?? DEFAULT_VIEW;
   const GAP = opts.gap ?? DEFAULT_GAP;
@@ -204,12 +214,24 @@ export function draw(layout: LayoutView, opts: DrawOptions = {}): Drawing {
       x += s.w + APART;
     }
   }
+  return fit(screens, rects, edge ? [edge] : [], VIEW, opts.below ?? 0);
+}
+
+interface RawEdge {
+  vertical: boolean;
+  x: number;
+  y: number;
+  len: number;
+}
+
+/** The rectangles (inches) centered on the canvas, which grows if they do not fit. */
+function fit(screens: LayoutScreen[], rects: Map<string, Rect>, raw: RawEdge[], VIEW: { w: number; h: number }, below: number): Drawing {
   const all = [...rects.values()];
-  if (all.length === 0) return { boxes: [], edge: null, aspect: VIEW.w / VIEW.h };
+  if (all.length === 0) return { boxes: [], edge: null, edges: [], aspect: VIEW.w / VIEW.h };
   const minx = Math.min(0, ...all.map((r) => r.x));
   const maxx = Math.max(...all.map((r) => r.x + r.w));
   const miny = Math.min(0, ...all.map((r) => r.y));
-  const maxy = Math.max(...all.map((r) => r.y + r.h)) + (opts.below ?? 0);
+  const maxy = Math.max(...all.map((r) => r.y + r.h)) + below;
   // If the desk does not fit in 76 × 26, the canvas grows with the same aspect ratio.
   const grow = Math.max(1, (maxx - minx) / VIEW.w, (maxy - miny) / VIEW.h);
   const W = VIEW.w * grow;
@@ -220,8 +242,158 @@ export function draw(layout: LayoutView, opts: DrawOptions = {}): Drawing {
     const r = rects.get(s.id);
     return r ? [{ id: s.id, left: ((r.x + ox) / W) * 100, top: ((r.y + oy) / H) * 100, width: (r.w / W) * 100, height: (r.h / H) * 100 }] : [];
   });
-  const e = edge ? { vertical: edge.vertical, left: ((edge.x + ox) / W) * 100, top: ((edge.y + oy) / H) * 100, length: (edge.len / (edge.vertical ? H : W)) * 100 } : null;
-  return { boxes, edge: e, aspect: W / H };
+  const edges = raw.map((e) => ({ vertical: e.vertical, left: ((e.x + ox) / W) * 100, top: ((e.y + oy) / H) * 100, length: (e.len / (e.vertical ? H : W)) * 100 }));
+  return { boxes, edge: edges[0] ?? null, edges, aspect: W / H };
+}
+
+// ---- Custom order (T-369) ------------------------------------------------------------------
+
+/** The user put the screens in an order of their own. */
+export const isCustom = (arr: Arrangement): boolean => (arr.order?.length ?? 0) > 0;
+
+/** Machine of a screen id of the order (`a:<id>`). */
+const machineOfId = (id: string): Machine | null => (id.startsWith("a:") ? "a" : id.startsWith("b:") ? "b" : null);
+
+/**
+ * The row the engine follows, left to right (`row` in tandem-input): the connected screens in
+ * the order; one the order does not name goes right after the last of its machine, and a
+ * machine the order does not name at all goes on its side of the preset, in its own order.
+ */
+export function rowOf(layout: LayoutView): string[] {
+  const usable = layout.screens.filter((s) => s.usable && s.machine);
+  const row = (layout.arrangement.order ?? []).filter((id, i, all) => all.indexOf(id) === i && usable.some((s) => s.id === id));
+  const machineOf = (id: string) => usable.find((x) => x.id === id)?.machine;
+  for (const m of ["a", "b"] as Machine[]) {
+    const rest = usable.filter((s) => s.machine === m && !row.includes(s.id)).sort((p, q) => (p.native?.x ?? p.x) - (q.native?.x ?? q.x) || (p.native?.y ?? p.y) - (q.native?.y ?? q.y));
+    const first = (layout.arrangement.aSide === "left" || layout.arrangement.aSide === "up") === (m === "a");
+    let front = 0;
+    for (const s of rest) {
+      const last = row.map(machineOf).lastIndexOf(m);
+      if (last >= 0) row.splice(last + 1, 0, s.id);
+      else if (first) row.splice(front++, 0, s.id);
+      else row.push(s.id);
+    }
+  }
+  return row;
+}
+
+/** The row with `id` moved to `index` (counted without it). */
+export function moveInRow(row: string[], id: string, index: number): string[] {
+  const rest = row.filter((x) => x !== id);
+  if (rest.length === row.length) return row;
+  const at = Math.max(0, Math.min(rest.length, index));
+  return [...rest.slice(0, at), id, ...rest.slice(at)];
+}
+
+/** Where a screen dropped at `x` (percent of the canvas) goes in the row: before the first one whose centre is to its right. */
+export function dropIndex(drawing: Drawing, row: string[], id: string, x: number): number {
+  const others = row.filter((r) => r !== id);
+  const centre = (r: string) => {
+    const b = drawing.boxes.find((box) => box.id === r);
+    return b ? b.left + b.width / 2 : Infinity;
+  };
+  const i = others.findIndex((r) => centre(r) > x);
+  return i < 0 ? others.length : i;
+}
+
+/**
+ * The arrangement with the screens in `row` (the patch the canvas saves). The screens of the old
+ * order that are not connected keep their place, after the one they followed. `aSide` follows
+ * the row (A on the left if a screen of A comes first) so the preset views and the crossing test
+ * say the same.
+ */
+export function withRow(arr: Arrangement, row: string[], screens: LayoutScreen[] = []): Arrangement {
+  const machineOf = (id: string) => screens.find((s) => s.id === id)?.machine ?? machineOfId(id);
+  const order = [...row];
+  const before = arr.order ?? [];
+  before.forEach((id, i) => {
+    if (order.includes(id) || !machineOf(id)) return;
+    const prev = before
+      .slice(0, i)
+      .reverse()
+      .find((p) => order.includes(p));
+    order.splice(prev === undefined ? 0 : order.indexOf(prev) + 1, 0, id);
+  });
+  const firstA = row.findIndex((id) => machineOf(id) === "a");
+  const firstB = row.findIndex((id) => machineOf(id) === "b");
+  const aSide: Side = firstA < 0 || firstB < 0 ? arr.aSide : firstA < firstB ? "left" : "right";
+  return { aSide, align: arr.align, order: order.filter((id) => machineOf(id) !== null) };
+}
+
+/** Drag `id` to `x` (percent of the canvas): the new arrangement, or `null` if nothing moves. */
+export function dragTo(layout: LayoutView, drawing: Drawing, id: string, x: number): Arrangement | null {
+  const row = rowOf(layout);
+  if (!row.includes(id)) return null;
+  const next = moveInRow(row, id, dropIndex(drawing, row, id, x));
+  if (isCustom(layout.arrangement) && next.join() === row.join()) return null;
+  return withRow(layout.arrangement, next, layout.screens);
+}
+
+/** Move `id` one place left (`-1`) or right (`1`) in the row, from the keyboard. */
+export function nudge(layout: LayoutView, id: string, dir: -1 | 1): Arrangement | null {
+  const row = rowOf(layout);
+  const i = row.indexOf(id);
+  if (i < 0 || i + dir < 0 || i + dir >= row.length) return null;
+  return withRow(layout.arrangement, moveInRow(row, id, i + dir), layout.screens);
+}
+
+/** The same arrangement (preset, alignment and custom order). */
+export function sameArrangement(x: Arrangement, y: Arrangement): boolean {
+  return x.aSide === y.aSide && x.align === y.align && (x.order ?? []).join("\n") === (y.order ?? []).join("\n");
+}
+
+/**
+ * The machines whose screens the custom order puts in another order than their own system does
+ * (Displays on macOS, Display settings on Windows): between them the cursor goes where the
+ * system says, so the user is told.
+ */
+export function systemOrderDiffers(layout: LayoutView): Machine[] {
+  if (!isCustom(layout.arrangement)) return [];
+  const row = rowOf(layout);
+  const byId = new Map(layout.screens.map((s) => [s.id, s]));
+  return (["a", "b"] as Machine[]).filter((m) => {
+    const own = row.map((id) => byId.get(id)).filter((s): s is LayoutScreen => s?.machine === m);
+    return own.some((s, i) => {
+      const prev = own[i - 1];
+      return prev !== undefined && (s.native?.x ?? s.x) < (prev.native?.x ?? prev.x);
+    });
+  });
+}
+
+/** The custom order drawn as the engine sees it: one row, each screen aligned with `align` and every pair of neighbours of different machines with its edge. */
+function drawRow(layout: LayoutView, opts: DrawOptions): Drawing {
+  const VIEW = opts.view ?? DEFAULT_VIEW;
+  const GAP = opts.gap ?? DEFAULT_GAP;
+  const k = FACTOR[layout.arrangement.align];
+  const byId = new Map(layout.screens.map((s) => [s.id, s]));
+  const row = rowOf(layout).flatMap((id) => {
+    const s = byId.get(id);
+    return s ? [s] : [];
+  });
+  const rects = new Map<string, Rect>();
+  const edges: RawEdge[] = [];
+  const H = Math.max(0, ...row.map((s) => s.h));
+  let x = 0;
+  let prev: { s: LayoutScreen; r: Rect } | null = null;
+  for (const s of row) {
+    if (prev) x += GAP;
+    const r = { x, y: (H - s.h) * k, w: s.w, h: s.h };
+    rects.set(s.id, r);
+    x += s.w;
+    if (prev && prev.s.machine !== s.machine) {
+      const from = Math.max(prev.r.y, r.y);
+      const to = Math.min(prev.r.y + prev.r.h, r.y + r.h);
+      if (to > from) edges.push({ vertical: true, x: r.x - GAP / 2, y: from, len: to - from });
+    }
+    prev = { s, r };
+  }
+  if (rects.size > 0) x += APART;
+  for (const s of layout.screens) {
+    if (rects.has(s.id)) continue;
+    rects.set(s.id, { x, y: H - s.h, w: s.w, h: s.h });
+    x += s.w + APART;
+  }
+  return fit(layout.screens, rects, edges, VIEW, opts.below ?? 0);
 }
 
 // ---- Panel ---------------------------------------------------------------------------------
@@ -267,7 +439,8 @@ export function panelFor(layout: LayoutView, selected: string): Panel | null {
 
 /** Put the other machine in `slot` of the mini plan of `machine`'s screen. */
 export function placeOther(arr: Arrangement, machine: Machine, slot: Side): Arrangement {
-  return { ...arr, aSide: machine === "a" ? OPPOSITE[slot] : slot };
+  // A preset clicked: it replaces the custom order (T-369); nothing else does.
+  return { aSide: machine === "a" ? OPPOSITE[slot] : slot, align: arr.align };
 }
 
 /** The screen chosen on opening: the main one of the other machine (the one usually moved around). */

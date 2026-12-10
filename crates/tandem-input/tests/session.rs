@@ -62,6 +62,7 @@ fn layout() -> Layout {
         b: pc,
         a_side: Side::Right,
         align: None,
+        ..Default::default()
     };
     Layout::compute(&arr, LayoutOptions { corner_margin: 0.0 }).unwrap()
 }
@@ -937,6 +938,7 @@ async fn with_every_monitor_on_the_other_machine_the_cursor_goes_there_by_itself
             b: vec![],
             a_side: Side::Right,
             align: None,
+            ..Default::default()
         },
         LayoutOptions { corner_margin: 0.0 },
     )
@@ -992,6 +994,7 @@ async fn a_server_starting_after_a_scene_change_uses_the_current_geometry() {
             b: vec![],
             a_side: Side::Right,
             align: None,
+            ..Default::default()
         },
         LayoutOptions { corner_margin: 0.0 },
     )
@@ -1046,6 +1049,7 @@ fn layout_stale_copy() -> Layout {
             b: vec![],
             a_side: Side::Right,
             align: None,
+            ..Default::default()
         },
         LayoutOptions { corner_margin: 0.0 },
     )
