@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -69,7 +69,8 @@ const RESERVED: usize = 65_536;
 const FLUSH_WAIT: Duration = Duration::from_secs(1);
 
 enum Msg {
-    Line(Vec<u8>),
+    /// A line and whether it is `WARN` or `ERROR`.
+    Line(Vec<u8>, bool),
     /// Something was put aside in the reserve: the writer looks at it.
     Wake,
     Flush(SyncSender<()>),
@@ -118,6 +119,9 @@ struct Shared {
     dropped: AtomicU64,
     /// `WARN` and `ERROR` lines that found the queue full.
     reserved: Mutex<VecDeque<Vec<u8>>>,
+    /// `WARN` and `ERROR` lines in the queue. They are older than anything in the reserve,
+    /// so the reserve waits for them: an `ERROR` never overtakes the `WARN` before it.
+    queued_important: AtomicUsize,
 }
 
 impl Shared {
@@ -168,8 +172,11 @@ impl NonBlocking {
 fn write_all(rx: Receiver<Msg>, mut out: impl Write, shared: &Shared) {
     while let Ok(msg) = rx.recv() {
         match msg {
-            Msg::Line(line) => {
+            Msg::Line(line, important) => {
                 let _ = out.write_all(&line);
+                if important {
+                    shared.queued_important.fetch_sub(1, Ordering::SeqCst);
+                }
             }
             Msg::Wake => {}
             Msg::Flush(done) => {
@@ -186,7 +193,14 @@ fn write_all(rx: Receiver<Msg>, mut out: impl Write, shared: &Shared) {
 /// Writes what was put aside and says how many lines were lost. Both go after the line the
 /// writer was behind on: the gap is between that line and the next one.
 fn drain(out: &mut impl Write, shared: &Shared) {
-    let reserved: Vec<Vec<u8>> = shared.reserved().drain(..).collect();
+    let reserved: Vec<Vec<u8>> = {
+        let mut reserved = shared.reserved();
+        if shared.queued_important.load(Ordering::SeqCst) > 0 {
+            Vec::new()
+        } else {
+            reserved.drain(..).collect()
+        }
+    };
     for line in reserved {
         let _ = out.write_all(&line);
     }
@@ -224,16 +238,33 @@ impl Drop for Line<'_> {
             return;
         }
         let line = std::mem::take(&mut self.buf);
-        let Err(TrySendError::Full(Msg::Line(line))) = self.to.tx.try_send(Msg::Line(line)) else {
-            return;
-        };
         let shared = &self.to.shared;
         if !self.important {
-            shared.dropped.fetch_add(1, Ordering::Relaxed);
+            if let Err(TrySendError::Full(_)) = self.to.tx.try_send(Msg::Line(line, false)) {
+                shared.dropped.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         }
         {
+            // Under the reserve's lock: while something waits in the reserve, a newer
+            // important line goes behind it instead of into the queue, so the order holds.
             let mut reserved = shared.reserved();
+            let line = if reserved.is_empty() {
+                shared.queued_important.fetch_add(1, Ordering::SeqCst);
+                match self.to.tx.try_send(Msg::Line(line, true)) {
+                    Ok(()) => return,
+                    Err(TrySendError::Full(Msg::Line(line, _))) => {
+                        shared.queued_important.fetch_sub(1, Ordering::SeqCst);
+                        line
+                    }
+                    Err(_) => {
+                        shared.queued_important.fetch_sub(1, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            } else {
+                line
+            };
             if reserved.len() >= RESERVED {
                 shared.dropped.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -270,6 +301,8 @@ mod tests {
     struct Gate {
         open: Arc<(Mutex<bool>, Condvar)>,
         out: Arc<Mutex<Vec<u8>>>,
+        /// The writer reached the sink (and is holding a line there).
+        entered: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Gate {
@@ -285,6 +318,7 @@ mod tests {
 
     impl Write for Gate {
         fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.entered.store(true, Ordering::SeqCst);
             let (lock, cv) = &*self.open;
             let mut open = lock.lock().unwrap();
             while !*open {
@@ -333,6 +367,28 @@ mod tests {
         assert!(text.contains("lines were dropped"), "{text}");
         let warn_at = text.find("WARN").unwrap();
         let error_at = text.find("ERROR").unwrap();
+        assert!(warn_at < error_at, "{text}");
+    }
+
+    #[test]
+    fn an_error_in_the_reserve_does_not_overtake_a_warning_in_the_queue() {
+        let gate = Gate::default();
+        let w = NonBlocking::with_queue("test", gate.clone(), 2).unwrap();
+        log(&w, "info 0\n");
+        // The writer holds "info 0" in the closed sink: the queue is empty again.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !gate.entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        warn(&w, "WARN first\n");
+        log(&w, "info 1\n");
+        // The queue is full: this one goes to the reserve.
+        warn(&w, "ERROR second\n");
+        gate.open();
+        flush_one(&w.tx);
+        let text = gate.text();
+        let warn_at = text.find("WARN first").unwrap();
+        let error_at = text.find("ERROR second").unwrap();
         assert!(warn_at < error_at, "{text}");
     }
 
