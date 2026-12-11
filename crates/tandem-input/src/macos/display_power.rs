@@ -125,6 +125,8 @@ fn watch_state() -> &'static WatchState {
 
 /// Called by CoreGraphics before (with `BeginConfigurationFlag`) and after every reconfiguration,
 /// Tandem's own included.
+// SAFETY: CoreGraphics calls it with valid arguments; it only touches atomics and never
+// dereferences `_user`.
 unsafe extern "C-unwind" fn on_reconfiguration(
     _display: CGDirectDisplayID,
     flags: CGDisplayChangeSummaryFlags,
