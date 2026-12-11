@@ -70,7 +70,8 @@ fn class_name(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-/// Tandem's own windows: this process and the UI's (`tandem*.exe`).
+/// Tandem's internal windows: this process's and those of the other Tandem executables except
+/// the UI, whose main window is an application window like any other (T-377).
 fn is_tandem(h: HWND) -> bool {
     let mut pid = 0u32;
     // SAFETY: `pid` outlives the call.
@@ -102,7 +103,7 @@ fn is_tandem(h: HWND) -> bool {
     }
     let path = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
     let exe = path.rsplit(['\\', '/']).next().unwrap_or_default();
-    exe.starts_with("tandem")
+    crate::rescue::is_internal_tandem_exe(exe)
 }
 
 /// A window the user sees as an application window.
