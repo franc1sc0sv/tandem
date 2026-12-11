@@ -139,6 +139,8 @@ struct Running {
     ui: IpcClient<tokio::io::DuplexStream>,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<Result<ShutdownReason, StoreError>>,
+    /// This agent's audit journal (T-376), in its own directory.
+    journal: Arc<tandem_journal::Journal>,
     _dir: tempfile::TempDir,
 }
 
@@ -283,7 +285,16 @@ async fn start_os_drag(
     std::fs::write(&paths.config, &text).unwrap();
     let mut cfg = AgentConfig::load(&paths.config).unwrap();
     cfg.os = os;
-    let started = daemon::start(
+    let journal = Arc::new(
+        tandem_journal::Journal::open(tandem_journal::Config::new(
+            dir.path().join("journal"),
+            &machine.to_string(),
+            "test",
+            "0.0.0",
+        ))
+        .unwrap(),
+    );
+    let started = daemon::start_with_journal(
         cfg,
         &paths,
         Backends::Custom {
@@ -303,6 +314,7 @@ async fn start_os_drag(
             health: common::health(),
             ..NetOptions::default()
         },
+        Some(journal.clone()),
     );
     let Daemon {
         agent,
@@ -330,6 +342,7 @@ async fn start_os_drag(
         ui,
         stop: Some(stop),
         task,
+        journal,
         _dir: dir,
     })
 }
@@ -2289,4 +2302,69 @@ mod file_drag {
         assert!(r.status.try_recv().is_err(), "no drag notice");
         r.stop().await;
     }
+}
+
+/// The focus records of one agent's journal: (epoch, owner, cause).
+fn focus_records(r: &Running) -> Vec<(u64, String, String)> {
+    r.journal.flush();
+    tandem_journal::query::journal(
+        &r._dir.path().join("journal"),
+        &tandem_journal::query::Query {
+            events: vec!["focus".into()],
+            ..Default::default()
+        },
+    )
+    .lines
+    .iter()
+    .map(|l| {
+        let v: serde_json::Value = serde_json::from_str(l).unwrap();
+        (
+            v["f"]["epoch"].as_u64().unwrap(),
+            v["f"]["owner"].as_str().unwrap().to_owned(),
+            v["f"]["cause"].as_str().unwrap().to_owned(),
+        )
+    })
+    .collect()
+}
+
+/// T-376: one change of the keyboard's owner leaves a record with the same epoch and owner in
+/// both machines' journals, so the two can be joined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_focus_change_leaves_matching_records_in_both_journals() {
+    let (mac_id, pc_id) = sides(Identity::from_seed([31; 32]), Identity::from_seed([32; 32]));
+    let mac_fake = FakeInputBackends::new(vec![screen("m32", 1920, 1080)]);
+    let pc_fake = FakeInputBackends::new(vec![screen("m34", 3440, 1440)]);
+    pc_fake.devices().set(vec![KEYBOARD, MOUSE]);
+    let (mac, pc) = tandemd::start_pair!(
+        |mac_port, pc_port| start(
+            Machine::A,
+            &mac_id,
+            mac_port,
+            (pc_id.public_key(), pc_port),
+            mac_fake.clone(),
+        ),
+        start(
+            Machine::B,
+            &pc_id,
+            pc_port,
+            (mac_id.public_key(), mac_port),
+            pc_fake.clone(),
+        )
+    );
+    let pc_serving = |s: &InputStatus| s.server == Machine::B && s.session;
+    mac.until_input(pc_serving).await;
+    pc.until_input(pc_serving).await;
+    // The user moves the Mac's mouse: the keyboard and mouse go to the Mac.
+    take_over(&mac, &mac_fake, &pc).await;
+
+    let (m, p) = (focus_records(&mac), focus_records(&pc));
+    let last = |v: &[(u64, String, String)]| v.last().cloned().unwrap();
+    let (me, pe) = (last(&m), last(&p));
+    assert_eq!(me.1, "a", "{m:?}");
+    assert_eq!((me.0, &me.1), (pe.0, &pe.1), "mac {m:?} / pc {p:?}");
+    // Each side says why: the Mac asked, the PC granted.
+    assert!(me.2 == "local_input" || me.2 == "peer_grant", "{m:?}");
+    assert_eq!(pe.2, "peer_claim", "{p:?}");
+    mac.stop().await;
+    pc.stop().await;
 }

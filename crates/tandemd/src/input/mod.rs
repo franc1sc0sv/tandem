@@ -1259,6 +1259,17 @@ async fn clipboard_module(sh: Arc<Shared>, mut streams: mpsc::UnboundedReceiver<
     }
 }
 
+/// Records the end of the clipboard task (turned off, or the engine stopped).
+struct ClipboardEnd(Arc<Shared>);
+
+impl Drop for ClipboardEnd {
+    fn drop(&mut self) {
+        self.0
+            .agent
+            .audit("clipboard.session", tandem_journal::json!({"state": "end"}));
+    }
+}
+
 /// Aborts the task when dropped: the clipboard can be turned off midway.
 struct AbortOnDrop(JoinHandle<()>);
 
@@ -1295,6 +1306,11 @@ async fn clipboard(sh: Arc<Shared>, streams: &mut mpsc::UnboundedReceiver<Incomi
     let (focus_tx, focus_rx) = watch::channel(focus(&sh, *sh.server.borrow()));
     let _tracker = AbortOnDrop(tokio::spawn(track_focus(sh.clone(), focus_tx)));
     let focused = *focus_rx.borrow();
+    sh.agent.audit(
+        "clipboard.session",
+        tandem_journal::json!({"state": "start"}),
+    );
+    let _ended = ClipboardEnd(sh.clone());
     let mut driver = ClipDriver::new(cb, sh.opts.clipboard, focused).with_focus(focus_rx);
     // A link switch moves the session to the new stream without ending it (T-366).
     let grace = sh.opts.session.dead_after;

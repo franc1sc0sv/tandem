@@ -178,6 +178,10 @@ Own external dependency: `monitor-ddc` (repo `monitor-firmware`, A5), pinned by 
 
 Measurement always available (monotonic timestamps, offset estimated with the heartbeats), a bench in `tandem-sim`, a hot path without shared queues, and the known failures covered (hook removed by Windows, tap disabled on macOS, stuck keys, per-screen DPI). Details in T-093.
 
+### 7.2 Logs and the audit journal
+
+Besides the text log (lossy under bursts by design), each agent keeps an audit journal: JSONL, one record per state change, with UTC time, monotonic time, boot id and a gap-free sequence number, never dropped silently (a loss is counted and written as `journal_gap`). Daily files, gzip once closed, trimmed by size and age (`[logs]` in `tandem.toml`). Both machines' records carry the focus epoch and the link clock offset so they can be merged. `tandem logs` queries it and builds diagnosis bundles. Details in `docs/dev/logs.md` (T-376).
+
 ## 8. Tunnels (Claude uses the other machine)
 
 - **Tunnel** = a session between the two machines opened by a client (Claude through MCP or a person through the CLI), with id, title (the Claude session's), project (repo/folder) and destination machine. Several tunnels at once; several processes per tunnel.

@@ -4264,6 +4264,7 @@ dependencies = [
  "proptest",
  "serde_json",
  "tandem-core",
+ "tandem-journal",
  "tandem-link",
  "tandem-proto",
  "tandem-tunnel",

@@ -13,6 +13,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 serde_json.workspace = true
 tandem-core = { path = "../tandem-core" }
+tandem-journal = { path = "../tandem-journal" }
 tandem-proto = { path = "../tandem-proto" }
 tandemd = { path = "../tandemd" }
 thiserror.workspace = true
