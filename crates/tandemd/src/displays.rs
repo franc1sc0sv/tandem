@@ -814,10 +814,20 @@ fn builtin_target(
             let main = externals.iter().find(|d| d.main).unwrap_or(first);
             Some(BuiltinState::Mirror(main.id))
         }
-        BuiltinMode::Extended => saved.map(|s| match (s.on, s.mirror_of) {
-            (true, Some(of)) if externals.iter().any(|d| d.id == of) => BuiltinState::Mirror(of),
-            _ => BuiltinState::Own,
-        }),
+        BuiltinMode::Extended => match saved {
+            Some(s) => Some(match (s.on, s.mirror_of) {
+                (true, Some(of)) if externals.iter().any(|d| d.id == of) => {
+                    BuiltinState::Mirror(of)
+                }
+                _ => BuiltinState::Own,
+            }),
+            // Nothing of Tandem's to undo, but "on" means on: a panel left off (by an older
+            // version, or by hand) comes back. One the user mirrors is left as it is.
+            None => online
+                .iter()
+                .any(|d| d.builtin && !d.enabled)
+                .then_some(BuiltinState::Own),
+        },
     }
 }
 
@@ -929,6 +939,42 @@ mod tests {
     use tandem_input::displays::{FakeDisplayPower, PowerDisplay};
 
     use super::*;
+
+    #[test]
+    fn extended_turns_on_a_panel_left_off_without_a_record_but_keeps_a_users_mirror() {
+        let panel = |enabled: bool, mirror_of: Option<u32>| SystemDisplay {
+            id: 1,
+            key: None,
+            builtin: true,
+            enabled,
+            mirror_of,
+            main: false,
+        };
+        let external = SystemDisplay {
+            id: 2,
+            key: None,
+            builtin: false,
+            enabled: true,
+            mirror_of: None,
+            main: true,
+        };
+        let none = BTreeSet::new();
+        let off = [panel(false, None), external];
+        assert_eq!(
+            builtin_target(BuiltinMode::Extended, &off, None, &none),
+            Some(BuiltinState::Own)
+        );
+        let mirrored = [panel(true, Some(2)), external];
+        assert_eq!(
+            builtin_target(BuiltinMode::Extended, &mirrored, None, &none),
+            None
+        );
+        let own = [panel(true, None), external];
+        assert_eq!(
+            builtin_target(BuiltinMode::Extended, &own, None, &none),
+            None
+        );
+    }
 
     const MONITOR: &str = "lc34g55t-0a1b2c3d";
     const BUILTIN: u32 = 1;

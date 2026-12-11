@@ -8,8 +8,12 @@
 //! - runs them one at a time on its own thread (never two reconfigurations at once);
 //! - waits at most `timeout` for each; a call that does not come back leaves the thread
 //!   "in flight" and every later call fails at once, so the agent never hangs with it;
-//! - refuses a change while the system is reconfiguring its displays, or has been within the
-//!   quiet period ([`ReconfigWatch`]), so Tandem never piles a change on macOS's own.
+//! - refuses turning a display off or mirroring it while the system is reconfiguring its
+//!   displays, or has been within the quiet period ([`ReconfigWatch`]), so Tandem never piles a
+//!   change on macOS's own. Turning one back on is the safe direction and is never refused: it
+//!   waits up to [`SETTLE_WAIT`] for the system to settle and then goes ahead (the restores at
+//!   exit and start-up chain several, and each one's own reconfiguration must not refuse the
+//!   next).
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +27,19 @@ use crate::displays::{
 
 /// How long a display call may take before the agent gives up waiting for it.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// How long turning a display back on waits for the system to settle before going ahead.
+pub const SETTLE_WAIT: Duration = Duration::from_secs(2);
+
+/// What a call does to the displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Read,
+    /// Turns a display on: waits for quiet, never refused for it.
+    TurnOn,
+    /// Turns one off or mirrors it: refused while the system reconfigures.
+    Reduce,
+}
 
 /// Says whether the system is reconfiguring its displays now or just was.
 pub trait ReconfigWatch: Send + Sync + fmt::Debug {
@@ -38,6 +55,7 @@ pub struct ThreadedDisplayPower {
     in_flight: Arc<AtomicBool>,
     timeout: Duration,
     watch: Option<Arc<dyn ReconfigWatch>>,
+    settle: Duration,
 }
 
 impl fmt::Debug for ThreadedDisplayPower {
@@ -70,7 +88,14 @@ impl ThreadedDisplayPower {
             in_flight: Arc::new(AtomicBool::new(false)),
             timeout,
             watch,
+            settle: SETTLE_WAIT,
         }
+    }
+
+    /// Another wait for the system to settle before turning a display on (tests).
+    pub fn with_settle(mut self, settle: Duration) -> Self {
+        self.settle = settle;
+        self
     }
 
     /// A previous call has not come back yet.
@@ -80,13 +105,24 @@ impl ThreadedDisplayPower {
 
     fn call<T: Send + 'static>(
         &self,
-        change: bool,
+        kind: Kind,
         f: impl FnOnce(&dyn DisplayPower) -> Result<T, DisplayPowerError> + Send + 'static,
     ) -> Result<T, DisplayPowerError> {
-        if change && self.watch.as_ref().is_some_and(|w| w.busy()) {
-            return Err(DisplayPowerError::Platform(
-                "the system is reconfiguring the displays, waiting".into(),
-            ));
+        let busy = || self.watch.as_ref().is_some_and(|w| w.busy());
+        match kind {
+            Kind::Read => {}
+            Kind::Reduce if busy() => {
+                return Err(DisplayPowerError::Platform(
+                    "the system is reconfiguring the displays, waiting".into(),
+                ));
+            }
+            Kind::Reduce => {}
+            Kind::TurnOn => {
+                let until = std::time::Instant::now() + self.settle;
+                while busy() && std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
         }
         if self.in_flight.swap(true, Ordering::SeqCst) {
             return Err(DisplayPowerError::Platform(
@@ -128,24 +164,30 @@ impl DisplayPower for ThreadedDisplayPower {
     }
 
     fn active(&self) -> Result<Vec<PowerDisplay>, DisplayPowerError> {
-        self.call(false, |p| p.active())
+        self.call(Kind::Read, |p| p.active())
     }
 
     fn set_enabled(&self, id: u32, on: bool) -> Result<(), DisplayPowerError> {
-        self.call(true, move |p| p.set_enabled(id, on))
+        let kind = if on { Kind::TurnOn } else { Kind::Reduce };
+        self.call(kind, move |p| p.set_enabled(id, on))
     }
 
     fn online(&self) -> Result<Vec<SystemDisplay>, DisplayPowerError> {
-        self.call(false, |p| p.online())
+        self.call(Kind::Read, |p| p.online())
     }
 
     /// A lid that cannot be read is taken as closed: the built-in display is then left alone.
     fn lid_closed(&self) -> bool {
-        self.call(false, |p| Ok(p.lid_closed())).unwrap_or(true)
+        self.call(Kind::Read, |p| Ok(p.lid_closed()))
+            .unwrap_or(true)
     }
 
     fn set_builtin(&self, id: u32, state: BuiltinState) -> Result<(), DisplayPowerError> {
-        self.call(true, move |p| p.set_builtin(id, state))
+        let kind = match state {
+            BuiltinState::Own => Kind::TurnOn,
+            BuiltinState::Off | BuiltinState::Mirror(_) => Kind::Reduce,
+        };
+        self.call(kind, move |p| p.set_builtin(id, state))
     }
 }
 
@@ -268,6 +310,45 @@ mod tests {
     }
 
     #[test]
+    fn turning_on_waits_for_quiet_then_goes_ahead_even_if_the_system_stays_busy() {
+        // The exit restore chains several "on": each one's own reconfiguration keeps the
+        // watch busy, and that must never refuse the next (the panel would stay off).
+        let fake = Arc::new(FakeDisplayPower::new([PowerDisplay { id: 1, key: None }]));
+        let watch = Arc::new(Watch(AtomicBool::new(true)));
+        let power = ThreadedDisplayPower::new(
+            fake.clone(),
+            Duration::from_secs(5),
+            Some(watch.clone() as Arc<dyn ReconfigWatch>),
+        )
+        .with_settle(Duration::from_millis(100));
+        let t = Instant::now();
+        assert!(power.set_enabled(1, true).is_ok());
+        assert!(
+            t.elapsed() >= Duration::from_millis(100),
+            "it waited for quiet first"
+        );
+        // The fake has no panel, so it fails, but not for the reconfiguration.
+        let own = power.set_builtin(1, BuiltinState::Own);
+        assert!(
+            own.as_ref()
+                .err()
+                .is_none_or(|e| !e.to_string().contains("reconfiguring")),
+            "{own:?}"
+        );
+        // Quiet comes during the wait: it goes ahead right then.
+        let w = watch.clone();
+        let quiet = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            w.0.store(false, Ordering::SeqCst);
+        });
+        let power = power.with_settle(Duration::from_secs(5));
+        let t = Instant::now();
+        assert!(power.set_enabled(1, true).is_ok());
+        assert!(t.elapsed() < Duration::from_secs(2));
+        quiet.join().unwrap();
+    }
+
+    #[test]
     fn no_change_while_the_system_reconfigures_but_reads_go_through() {
         let fake = Arc::new(FakeDisplayPower::new([]));
         let watch = Arc::new(Watch(AtomicBool::new(true)));
@@ -276,9 +357,10 @@ mod tests {
             Duration::from_secs(5),
             Some(watch.clone() as Arc<dyn ReconfigWatch>),
         );
-        let err = power.set_enabled(1, true).unwrap_err();
+        let err = power.set_enabled(1, false).unwrap_err();
         assert!(err.to_string().contains("reconfiguring"), "{err}");
-        assert!(power.set_builtin(1, BuiltinState::Own).is_err());
+        assert!(power.set_builtin(1, BuiltinState::Off).is_err());
+        assert!(power.set_builtin(1, BuiltinState::Mirror(2)).is_err());
         assert!(fake.calls().is_empty());
         assert!(power.online().is_ok(), "reading is not a reconfiguration");
         assert!(!power.wedged(), "a refused change is not left in flight");
