@@ -11,7 +11,6 @@
 //! for what is queued, before the process exits.
 
 use std::collections::VecDeque;
-use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -26,17 +25,28 @@ use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::prelude::*;
 
 pub const ENV_VAR: &str = "TANDEM_LOG";
-const FILE: &str = "tandemd.log";
+/// Forces the copy on stdout even when it is not a terminal.
+pub const STDOUT_VAR: &str = "TANDEM_LOG_STDOUT";
 
 /// Returns the log file's path.
+///
+/// The file rolls by day and size and its closed files are compressed and trimmed
+/// ([`crate::logfile`], T-376). stdout only gets a copy when it is a terminal: under launchd
+/// it is a file, and the copy made it grow for ever next to the real log.
 pub fn init(log_dir: &Path) -> io::Result<PathBuf> {
+    use std::io::IsTerminal;
+
     crate::paths::create_private_dir(log_dir)?;
-    let path = log_dir.join(FILE);
-    let file = OpenOptions::new().create(true).append(true).open(&path)?;
+    let file = crate::logfile::RollingFile::open(log_dir)?;
     let filter = EnvFilter::try_from_env(ENV_VAR).unwrap_or_else(|_| EnvFilter::new("info"));
+    let stdout = if io::stdout().is_terminal() || std::env::var_os(STDOUT_VAR).is_some() {
+        Some(fmt::layer().with_writer(NonBlocking::spawn("stdout", io::stdout())?))
+    } else {
+        None
+    };
     tracing_subscriber::registry()
         .with(filter)
-        .with(fmt::layer().with_writer(NonBlocking::spawn("stdout", io::stdout())?))
+        .with(stdout)
         .with(
             fmt::layer()
                 .with_ansi(false)
@@ -44,15 +54,79 @@ pub fn init(log_dir: &Path) -> io::Result<PathBuf> {
         )
         .try_init()
         .map_err(io::Error::other)?;
-    Ok(path)
+    Ok(log_dir.join(crate::logfile::FILE))
+}
+
+/// What the logs may keep, from `[logs]` in `tandem.toml`: it applies from the next
+/// retention pass (a day change or a restart) for the text log, and from the next hourly
+/// one for the journal.
+pub fn set_retention(cfg: &crate::config::LogsConfig) {
+    *crate::logfile::policy()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = cfg.text_policy();
+    if let Some(j) = tandem_journal::global() {
+        j.set_policy(cfg.journal_policy());
+    }
+}
+
+/// Opens the audit journal in `<log_dir>/journal` and records the agent's start (T-376).
+pub fn init_journal(
+    log_dir: &Path,
+    machine: &str,
+    os: &str,
+    cfg: &crate::config::LogsConfig,
+) -> io::Result<()> {
+    let mut c = tandem_journal::Config::new(
+        log_dir.join("journal"),
+        machine,
+        os,
+        env!("CARGO_PKG_VERSION"),
+    );
+    c.policy = cfg.journal_policy();
+    let j = tandem_journal::init(c)?;
+    j.record_durable(
+        "agent.start",
+        tandem_journal::json!({
+            "pid": std::process::id(),
+            "exe": std::env::current_exe().ok().map(|p| p.display().to_string()),
+        }),
+    );
+    Ok(())
+}
+
+/// macOS: what the old `~/Library/Logs/Tandem/tandemd.log` (launchd's output file) holds
+/// moves into the log directory, where retention takes care of it
+/// ([`crate::logfile::migrate_legacy`]).
+pub fn migrate_launchd_log(log_dir: &Path) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let Some(home) = dirs::home_dir() else { return };
+    let legacy = home.join("Library/Logs/Tandem/tandemd.log");
+    match crate::logfile::migrate_legacy(&legacy, log_dir) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(
+            "the old launchd log ({n} bytes) moved into {}",
+            log_dir.display()
+        ),
+        Err(e) => tracing::warn!("could not move the old launchd log: {e}"),
+    }
 }
 
 /// Also writes panics to the log (T-334): the default hook only prints to stderr, which the
-/// LaunchAgent and the Windows scheduled task do not keep.
+/// LaunchAgent and the Windows scheduled task do not keep. The journal gets it durably
+/// (T-376): the record is synced before the process goes on to die.
 pub fn log_panics() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         tracing::error!("panic: {info}");
+        tandem_journal::record_durable(
+            "agent.panic",
+            tandem_journal::json!({
+                "message": info.to_string(),
+                "thread": std::thread::current().name().map(str::to_owned),
+            }),
+        );
         flush();
         previous(info);
     }));

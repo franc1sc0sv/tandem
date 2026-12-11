@@ -168,6 +168,7 @@ impl Injector for ThreadedInjector {
 fn run<I: Injector>(mut inner: I, shared: &Shared, pulse: &tandem_core::stall::Pulse) {
     raise_priority();
     let mut wait = Histogram::new();
+    let mut rollup = tandem_journal::rollup::Rollup::new(Instant::now());
     let mut report_at = Instant::now() + REPORT_EVERY;
     let mut tick_at = Instant::now() + TICK_EVERY;
     loop {
@@ -194,7 +195,7 @@ fn run<I: Injector>(mut inner: I, shared: &Shared, pulse: &tandem_core::stall::P
                     .map(|(g, _)| g)
                     .unwrap_or_else(|e| e.into_inner().0);
                 if Instant::now() >= report_at {
-                    report(&mut wait, st.mailbox.take_coalesced());
+                    report(&mut wait, &mut rollup, st.mailbox.take_coalesced());
                     report_at = Instant::now() + REPORT_EVERY;
                 }
             }
@@ -220,22 +221,50 @@ fn run<I: Injector>(mut inner: I, shared: &Shared, pulse: &tandem_core::stall::P
         }
         if now >= report_at {
             let coalesced = shared.lock().mailbox.take_coalesced();
-            report(&mut wait, coalesced);
+            report(&mut wait, &mut rollup, coalesced);
             report_at = now + REPORT_EVERY;
         }
     }
 }
 
-fn report(wait: &mut Histogram, coalesced: u64) {
-    if let Some(l) = wait.take() {
-        tracing::info!(
-            n = l.count,
-            p50_us = l.p50_us,
-            p99_us = l.p99_us,
-            max_us = l.max_us,
-            coalesced,
-            "injection thread (queued → injected)"
+fn report(wait: &mut Histogram, rollup: &mut tandem_journal::rollup::Rollup, coalesced: u64) {
+    let Some(l) = wait.take() else { return };
+    let w = tandem_journal::rollup::Window {
+        count: l.count,
+        p50_us: l.p50_us,
+        p99_us: l.p99_us,
+        max_us: l.max_us,
+    };
+    let verdict = rollup.add(Instant::now(), w);
+    // A line a minute while healthy, one per slow window (T-376); the journal has the rest.
+    macro_rules! line {
+        ($level:ident) => {
+            tracing::$level!(
+                n = l.count,
+                p50_us = l.p50_us,
+                p99_us = l.p99_us,
+                max_us = l.max_us,
+                coalesced,
+                "injection thread (queued → injected)"
+            )
+        };
+    }
+    if verdict.log_info {
+        line!(info);
+    } else {
+        line!(debug);
+    }
+    if w.is_slow() {
+        tandem_journal::record(
+            "latency.slow",
+            tandem_journal::json!({
+                "what": "injection", "events": l.count, "p50_us": l.p50_us,
+                "p99_us": l.p99_us, "max_us": l.max_us, "coalesced": coalesced,
+            }),
         );
+    }
+    if let Some(summary) = verdict.summary {
+        tandem_journal::record("latency.summary", summary.fields("injection"));
     }
 }
 

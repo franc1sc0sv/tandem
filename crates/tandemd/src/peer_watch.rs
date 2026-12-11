@@ -126,6 +126,10 @@ fn mark_lost(agent: &Agent, since: Instant) -> bool {
          (power cut or suspended?): it is considered off"
     );
     tracing::warn!("{reason}");
+    agent.audit(
+        "peer.lost",
+        tandem_journal::json!({"peer": peer, "silent_s": secs, "reason": reason}),
+    );
     // First the state, then the notice: whoever receives it already sees it off.
     if let Err(e) = agent.set_state(state) {
         tracing::warn!("{e}");
@@ -150,6 +154,7 @@ fn mark_on(agent: &Agent) -> bool {
     let mut state = agent.state();
     if !state.is_on(peer) {
         tracing::info!("{peer} responded again: considered on");
+        agent.audit("peer.back", tandem_journal::json!({"peer": peer}));
         state.on.set(peer, true);
         if let Err(e) = agent.set_state(state) {
             tracing::warn!("{e}");

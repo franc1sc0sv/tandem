@@ -15,6 +15,7 @@ bytes.workspace = true
 keycode.workspace = true
 serde.workspace = true
 tandem-core = { path = "../tandem-core" }
+tandem-journal = { path = "../tandem-journal" }
 tandem-link = { path = "../tandem-link" }
 tandem-proto = { path = "../tandem-proto" }
 thiserror.workspace = true

@@ -570,6 +570,10 @@ async fn follow(
     let mut current: Option<ActiveLink> = None;
     let mut tick = tokio::time::interval(sh.opts.report_every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // What woke the loop, for the audit record of a change of owner (T-376), and the epoch
+    // the other machine sent with it, so both journals can be joined on the epoch.
+    let mut cause = "start";
+    let mut peer_epoch: Option<u64> = None;
     let send = |l: &Option<ActiveLink>, m: Option<FocusMsg>| {
         if let (Some(l), Some(m)) = (l, m) {
             l.handle.client.send(ControlMsg::Focus(m));
@@ -593,7 +597,19 @@ async fn follow(
         }
         if *sh.server.borrow() != f.server() {
             tracing::info!(keyboard = %f.server(), "the keyboard and mouse moved to another machine");
+            sh.agent.audit(
+                "focus.changed",
+                tandem_journal::json!({
+                    "owner": f.server(),
+                    "previous": *sh.server.borrow(),
+                    "epoch": f.epoch(),
+                    "peer_epoch": peer_epoch,
+                    "cause": cause,
+                    "side": sh.me,
+                }),
+            );
         }
+        peer_epoch = None;
         set(&sh.server, f.server());
         let hub = presence.as_mut().map(|p| p.borrow_and_update().hub());
         set(&sh.hub_here, hub);
@@ -605,8 +621,9 @@ async fn follow(
             }),
         );
         tokio::select! {
-            () = changed(&mut link) => {}
+            () = changed(&mut link) => cause = "link",
             () = changed(&mut activity) => {
+                cause = "local_input";
                 let at = *activity.borrow_and_update();
                 if let Some(at) = at {
                     let out = f.local_input(at, current.is_some());
@@ -615,6 +632,11 @@ async fn follow(
             }
             msg = msgs.recv() => match msg {
                 Some(m) => {
+                    (cause, peer_epoch) = match m {
+                        FocusMsg::Claim { epoch } => ("peer_claim", Some(epoch)),
+                        FocusMsg::Grant { epoch } => ("peer_grant", Some(epoch)),
+                        FocusMsg::State { epoch, .. } => ("peer_state", Some(epoch)),
+                    };
                     let out = f.receive(m, Instant::now());
                     send(&current, out);
                 }
@@ -622,6 +644,7 @@ async fn follow(
                 None => std::future::pending::<()>().await,
             },
             () = changed(&mut declared) => {
+                cause = "declared";
                 let now = *declared.borrow_and_update();
                 if now != last_declared {
                     last_declared = now;
@@ -636,8 +659,11 @@ async fn follow(
                     Some(p) => changed(p).await,
                     None => std::future::pending().await,
                 }
-            } => {}
-            _ = tick.tick() => send(&current, Some(f.state())),
+            } => cause = "hub",
+            _ = tick.tick() => {
+                cause = "tick";
+                send(&current, Some(f.state()));
+            }
         }
     }
 }

@@ -471,6 +471,10 @@ pub fn run_pipeline(
         let now = Instant::now();
         translator.flush_expired(now, out);
         if watchdog.tick(now) == WatchdogAction::Reinstall {
+            tandem_journal::record(
+                "input.hooks.reinstall",
+                tandem_journal::json!({"reinstalls": watchdog.reinstalls() + 1}),
+            );
             control.reinstall();
         }
     }
