@@ -316,6 +316,15 @@ fn write_scenes(doc: &mut DocumentMut, scenes_of: &[tandem_core::Scene]) {
         if s.both_on {
             t.insert("both_on", toml_edit::value(true));
         }
+        if s.builtin_display != Default::default() {
+            let mut b = toml_edit::InlineTable::new();
+            for (key, mode) in [("a", s.builtin_display.a), ("b", s.builtin_display.b)] {
+                if let Some(mode) = mode {
+                    b.insert(key, mode.as_str().into());
+                }
+            }
+            t.insert("builtin_display", Item::Value(Value::InlineTable(b)));
+        }
         if !s.shortcut.is_empty() {
             let keys: toml_edit::Array = s.shortcut.iter().map(String::as_str).collect();
             t.insert("shortcut", Item::Value(Value::Array(keys)));
@@ -805,6 +814,27 @@ scale = 2.0
         sync.desk.builtin_display = Default::default();
         let back = with_desk(&out, Machine::B, &sync).unwrap();
         assert!(!back.contains("builtin_display"), "{back}");
+    }
+
+    #[test]
+    fn the_scene_built_in_display_mode_survives_the_file() {
+        let mut sync = sync_of(PC, 3);
+        sync.desk.scenes = vec![
+            tandem_core::Scene::new("alone", "Mac alone"),
+            tandem_core::Scene::new("work", "Work"),
+        ];
+        sync.desk.scenes[0]
+            .builtin_display
+            .set(Machine::B, tandem_core::BuiltinMode::Extended);
+        let out = with_desk(PC, Machine::B, &sync).unwrap();
+        assert!(
+            out.contains("builtin_display = { b = \"extended\" }"),
+            "{out}"
+        );
+        let cfg = AgentConfig::from_toml(&out).unwrap();
+        assert_eq!(cfg.desk.scenes, sync.desk.scenes);
+        // The other scenes do not write the key.
+        assert_eq!(out.matches("builtin_display = {").count(), 1, "{out}");
     }
 
     #[test]

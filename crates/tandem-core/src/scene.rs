@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::desk::BuiltinDisplays;
 use crate::model::{Arrangement, Desk, Machine, Machines, Os};
 use crate::monitor::MonitorCable;
 use crate::plan::{Abilities, Plan, PlanError, Step};
@@ -52,6 +53,10 @@ pub struct Scene {
     /// Empty = no shortcut.
     #[serde(default)]
     pub shortcut: Vec<String>,
+    /// What each Mac does with its built-in display while this scene is the active one (T-374);
+    /// a machine without a mode here keeps the desk's (`[builtin_display]`).
+    #[serde(default)]
+    pub builtin_display: BuiltinDisplays,
 }
 
 fn default_icon() -> String {
@@ -70,6 +75,7 @@ impl Scene {
             require_on: None,
             both_on: false,
             shortcut: Vec::new(),
+            builtin_display: BuiltinDisplays::default(),
         }
     }
 
@@ -532,6 +538,25 @@ mod tests {
         assert_eq!(full.layout.map(|l| l.a_side), Some(Side::Up));
         assert_eq!(full.require_on, Some(Machine::B));
         assert!(toml::from_str::<Scene>("id = \"x\"\nname = \"X\"\nmode = 1").is_err());
+    }
+
+    #[test]
+    fn a_scene_can_carry_a_built_in_display_mode_per_machine() {
+        use crate::desk::BuiltinMode;
+        let s: Scene =
+            toml::from_str("id = \"x\"\nname = \"Mac alone\"\n[builtin_display]\nb = \"extended\"")
+                .unwrap();
+        assert_eq!(
+            s.builtin_display.get(Machine::B),
+            Some(BuiltinMode::Extended)
+        );
+        assert_eq!(s.builtin_display.get(Machine::A), None);
+        // Without the table the scene leaves the desk's mode alone.
+        assert_eq!(Scene::new("x", "X").builtin_display.get(Machine::B), None);
+        assert!(
+            toml::from_str::<Scene>("id = \"x\"\nname = \"X\"\n[builtin_display]\nb = \"off\"")
+                .is_err()
+        );
     }
 
     #[test]
