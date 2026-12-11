@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tandem_core::{BuiltinMode, DisplayKey, Machine};
@@ -113,6 +113,12 @@ struct Inner {
     /// The last state the built-in display was set to, and the next try after a failure.
     builtin_set: Option<BuiltinState>,
     builtin_retry: Option<Retry>,
+    /// The EDID identity of every external display whose monitor does not show this machine (or
+    /// whose input has been unknown for [`UNKNOWN_GRACE`]): nobody sees this machine on them, so
+    /// the built-in display does not count them as a screen (T-374).
+    away: BTreeSet<DisplayKey>,
+    /// Since when the input of each monitor is unknown, by display, for `away`.
+    unknown_keys: BTreeMap<DisplayKey, Instant>,
     /// The agent is exiting: nothing goes off any more.
     stopped: bool,
     /// When each screen was last known to show the other machine, for the window rescue: an
@@ -373,6 +379,7 @@ impl DisplayGuard {
         inner
             .holds
             .retain(|m, until| now < *until && shows.get(m) != Some(&me));
+        Self::follow_away(&mut inner, me, shows, keys, now);
         self.turn_on_shown(&mut inner, me, shows, now);
         if inner.stopped || self.power.control() != DisplayControl::Available {
             return;
@@ -395,6 +402,37 @@ impl DisplayGuard {
                 }
             }
         }
+    }
+
+    /// Which external displays show nothing of this machine (T-374): their monitor shows the other
+    /// machine, or its input is not known for the grace (a lost link must not leave a Mac with its
+    /// built-in display off and every other screen on the PC's input).
+    fn follow_away(
+        inner: &mut Inner,
+        me: Machine,
+        shows: &BTreeMap<String, Machine>,
+        keys: &BTreeMap<String, DisplayKey>,
+        now: Instant,
+    ) {
+        let mut away = BTreeSet::new();
+        let mut unknown = BTreeMap::new();
+        for (monitor, key) in keys {
+            match shows.get(monitor) {
+                Some(m) if *m == me => {}
+                Some(_) => {
+                    away.insert(*key);
+                }
+                None => {
+                    let since = inner.unknown_keys.get(key).copied().unwrap_or(now);
+                    unknown.insert(*key, since);
+                    if now.saturating_duration_since(since) >= UNKNOWN_GRACE {
+                        away.insert(*key);
+                    }
+                }
+            }
+        }
+        inner.away = away;
+        inner.unknown_keys = unknown;
     }
 
     /// The displays off whose monitor shows this machine again, or whose input has not been known
@@ -530,7 +568,17 @@ impl DisplayGuard {
         let Some(builtin) = online.iter().find(|d| d.builtin).copied() else {
             return;
         };
-        let Some(want) = builtin_target(mode, &builtin, &online, inner.builtin) else {
+        let held = self.hold_active();
+        let want = if held {
+            // The manual escape (T-374): on, whatever the mode says.
+            Some(match current_state(&builtin) {
+                BuiltinState::Off => BuiltinState::Own,
+                s => s,
+            })
+        } else {
+            builtin_target(mode, &online, inner.builtin, &inner.away)
+        };
+        let Some(want) = want else {
             inner.builtin_retry = None;
             return;
         };
@@ -593,11 +641,25 @@ impl DisplayGuard {
     /// that was off is left as it is: turning it off again could leave no display at all.
     fn restore_builtin(&self) {
         let mut inner = lock(&self.inner);
-        let Some(saved) = inner.builtin else { return };
+        if self.power.control() != DisplayControl::Available || self.power.lid_closed() {
+            return;
+        }
         let online = self.power.online().unwrap_or_default();
         let now = online.iter().find(|d| d.builtin).copied();
+        // Without a record, a panel found on is left alone; one found off still comes back
+        // (T-374): the Mac is never left without its screen when Tandem is not managing it.
+        let Some(saved) = inner.builtin.or_else(|| {
+            now.filter(|d| !d.enabled).map(|d| SavedBuiltin {
+                id: d.id,
+                on: true,
+                mirror_of: None,
+            })
+        }) else {
+            return;
+        };
         let id = now.map_or(saved.id, |d| d.id);
-        if saved.on && now.is_none_or(|d| !restored(saved, &d)) {
+        let off = now.is_none_or(|d| !d.enabled);
+        if off || (saved.on && now.is_none_or(|d| !restored(saved, &d))) {
             let state = match saved.mirror_of {
                 Some(of) if online.iter().any(|d| d.id == of && d.enabled) => {
                     BuiltinState::Mirror(of)
@@ -608,11 +670,21 @@ impl DisplayGuard {
                 tracing::warn!("could not put the built-in display back: {e}");
                 return;
             }
+            tracing::info!(?state, "the built-in display is on");
         }
         inner.builtin = None;
         inner.builtin_set = None;
         inner.builtin_retry = None;
         self.save_builtin(&inner);
+    }
+
+    /// The manual escape (`tandemd --builtin-on`, the tray) asked to keep the panel on and the
+    /// request has not expired.
+    fn hold_active(&self) -> bool {
+        self.file
+            .as_deref()
+            .and_then(Path::parent)
+            .is_some_and(|dir| hold_until(dir).is_some_and(|until| SystemTime::now() < until))
     }
 
     fn builtin_file(&self) -> Option<PathBuf> {
@@ -691,23 +763,19 @@ fn restored(saved: SavedBuiltin, now: &SystemDisplay) -> bool {
 /// display it is always on: the user is never left without a screen.
 fn builtin_target(
     mode: BuiltinMode,
-    builtin: &SystemDisplay,
     online: &[SystemDisplay],
     saved: Option<SavedBuiltin>,
+    away: &BTreeSet<DisplayKey>,
 ) -> Option<BuiltinState> {
+    // An external display that shows nothing of this machine is not a screen (T-374).
     let externals: Vec<&SystemDisplay> = online
         .iter()
         .filter(|d| !d.builtin && d.enabled && d.mirror_of.is_none())
+        .filter(|d| !d.key.is_some_and(|k| away.contains(&k)))
         .collect();
     let Some(first) = externals.first() else {
-        return Some(match current_state(builtin) {
-            // A mirror of a display that is gone: on its own.
-            BuiltinState::Mirror(of) if !online.iter().any(|d| d.id == of && d.enabled) => {
-                BuiltinState::Own
-            }
-            BuiltinState::Off => BuiltinState::Own,
-            s => s,
-        });
+        // A mirror of a display nobody sees would be black as well: on its own.
+        return Some(BuiltinState::Own);
     };
     match mode {
         BuiltinMode::ExternalOnly => Some(BuiltinState::Off),
@@ -720,6 +788,60 @@ fn builtin_target(
             _ => BuiltinState::Own,
         }),
     }
+}
+
+/// The file of the manual escape, next to the other state files.
+const HOLD_FILE: &str = "builtin-hold";
+
+/// How long the manual escape keeps the panel on.
+pub const BUILTIN_HOLD: Duration = Duration::from_secs(3600);
+
+/// Until when the manual escape holds the panel on, if it was asked.
+fn hold_until(dir: &Path) -> Option<SystemTime> {
+    let text = std::fs::read_to_string(dir.join(HOLD_FILE)).ok()?;
+    let secs: u64 = text.trim().parse().ok()?;
+    Some(UNIX_EPOCH + Duration::from_secs(secs))
+}
+
+/// Writes the escape: the running agent leaves the panel on until `until`.
+pub fn hold_builtin_on(dir: &Path, until: SystemTime) -> std::io::Result<()> {
+    let secs = until
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    write_atomic(&dir.join(HOLD_FILE), secs.to_string().as_bytes())
+}
+
+/// The manual escape (T-374): turns the built-in display on from this process, without the
+/// agent, and asks a running agent to leave it on for [`BUILTIN_HOLD`]. Says what it did.
+pub fn builtin_on(power: &dyn DisplayPower, dir: &Path, now: SystemTime) -> Result<String, String> {
+    if let DisplayControl::Unavailable(why) = power.control() {
+        return Err(format!("display control is not available: {why}"));
+    }
+    let online = power.online().map_err(|e| e.to_string())?;
+    let Some(panel) = online.iter().find(|d| d.builtin).copied() else {
+        return Err("this machine has no built-in display".into());
+    };
+    hold_builtin_on(dir, now + BUILTIN_HOLD)
+        .map_err(|e| format!("could not write the hold: {e}"))?;
+    if power.lid_closed() {
+        return Ok("the lid is closed: the built-in display comes on when it opens".into());
+    }
+    if panel.enabled {
+        return Ok(
+            "the built-in display is already on; Tandem will leave it on for an hour".into(),
+        );
+    }
+    power
+        .set_builtin(panel.id, BuiltinState::Own)
+        .map_err(|e| format!("could not turn the built-in display on: {e}"))?;
+    Ok("the built-in display is on; Tandem will leave it on for an hour".into())
+}
+
+/// [`builtin_on`] with this system's display control: for the command line and the tray.
+pub fn builtin_on_here(dir: &Path) -> Result<String, String> {
+    let power = tandem_input::displays::system_display_power();
+    builtin_on(power.as_ref(), dir, SystemTime::now())
 }
 
 fn load_builtin(file: &Path) -> Option<SavedBuiltin> {
@@ -1334,5 +1456,157 @@ mod tests {
             g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
         }
         assert!(!fake.active().unwrap().is_empty());
+    }
+
+    /// T-374: a panel found off (a crash of an old version, a failed restore) is on after the
+    /// exit, whatever the mode and whatever was saved: the Mac is never left without its screen.
+    #[test]
+    fn the_exit_turns_on_a_panel_that_was_already_off() {
+        let fake = macbook();
+        fake.force(PANEL, false);
+        let g = DisplayGuard::new(fake.clone(), None);
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, Instant::now());
+        assert!(!fake.is_on(PANEL), "off, and nothing to change");
+        g.shut_down();
+        assert!(fake.is_on(PANEL));
+        g.shut_down();
+        assert_eq!(fake.builtin_calls().len(), 1, "once");
+    }
+
+    #[test]
+    fn the_exit_with_the_lid_closed_leaves_the_panel_alone() {
+        let fake = macbook();
+        fake.force(PANEL, false);
+        fake.set_lid_closed(true);
+        let g = DisplayGuard::new(fake.clone(), None);
+        g.shut_down();
+        assert!(fake.builtin_calls().is_empty());
+    }
+
+    /// The panel that could not be turned on at exit is still recorded for the next start.
+    #[test]
+    fn a_panel_that_fails_to_come_back_at_exit_is_tried_at_start_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("displays-off.json");
+        let fake = macbook();
+        let g = DisplayGuard::new(fake.clone(), Some(file.clone()));
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, Instant::now());
+        fake.fail_next(1);
+        g.shut_down();
+        assert!(!fake.is_on(PANEL));
+        assert!(dir.path().join("builtin-display.json").exists());
+        let next = DisplayGuard::new(fake.clone(), Some(file));
+        next.restore_saved();
+        assert!(fake.is_on(PANEL));
+    }
+
+    fn g5() -> DisplayKey {
+        DisplayKey {
+            vendor: 0x4C2D,
+            product: 0x748A,
+            serial: 5,
+        }
+    }
+
+    fn both_monitors() -> BTreeMap<String, DisplayKey> {
+        BTreeMap::from([(MONITOR.to_owned(), key()), ("odyssey-g5".to_owned(), g5())])
+    }
+
+    fn inputs(a: Option<Machine>, b: Option<Machine>) -> BTreeMap<String, Machine> {
+        let mut m = BTreeMap::new();
+        if let Some(a) = a {
+            m.insert(MONITOR.to_owned(), a);
+        }
+        if let Some(b) = b {
+            m.insert("odyssey-g5".to_owned(), b);
+        }
+        m
+    }
+
+    /// T-374: an external display that shows the PC is not a screen for the Mac's user.
+    #[test]
+    fn the_panel_is_on_while_every_external_monitor_shows_the_other_machine() {
+        let fake = macbook();
+        let g = DisplayGuard::new(fake.clone(), None);
+        let t = Instant::now();
+        let keys = both_monitors();
+        let here = inputs(Some(ME), Some(ME));
+        g.reconcile(ME, &here, &keys, t);
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        assert!(!fake.is_on(PANEL), "externals show the Mac: panel off");
+        let away = inputs(Some(ME.other()), Some(ME.other()));
+        g.reconcile(ME, &away, &keys, t);
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        assert!(fake.is_on(PANEL), "nothing of the Mac to see: panel on");
+        // One monitor shows the Mac again: the panel goes off again.
+        let one = inputs(Some(ME.other()), Some(ME));
+        g.reconcile(ME, &one, &keys, t);
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        assert!(!fake.is_on(PANEL));
+    }
+
+    /// A DDC read that fails for a moment does not make the panel blink; a lost link does.
+    #[test]
+    fn an_unknown_input_turns_the_panel_on_only_after_the_grace() {
+        let fake = macbook();
+        let g = DisplayGuard::new(fake.clone(), None);
+        let t = Instant::now();
+        let keys = both_monitors();
+        g.reconcile(ME, &inputs(Some(ME), Some(ME)), &keys, t);
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        assert!(!fake.is_on(PANEL));
+        let unknown = inputs(None, None);
+        let soon = t + Duration::from_secs(1);
+        g.reconcile(ME, &unknown, &keys, soon);
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, soon);
+        assert!(!fake.is_on(PANEL), "within the grace");
+        let later = soon + UNKNOWN_GRACE;
+        g.reconcile(ME, &unknown, &keys, later);
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, later);
+        assert!(fake.is_on(PANEL));
+    }
+
+    #[test]
+    fn the_hold_keeps_the_panel_on_whatever_the_mode_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("displays-off.json");
+        let fake = macbook();
+        let g = DisplayGuard::new(fake.clone(), Some(file));
+        let t = Instant::now();
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        assert!(!fake.is_on(PANEL));
+        hold_builtin_on(dir.path(), SystemTime::now() + Duration::from_secs(60)).unwrap();
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        assert!(fake.is_on(PANEL), "the hold turns it on");
+        g.reconcile_builtin(BuiltinMode::Mirror, t);
+        assert!(fake.is_on(PANEL));
+        assert_eq!(fake.mirror_of(PANEL), None);
+        // Expired: the mode is back.
+        hold_builtin_on(dir.path(), SystemTime::now() - Duration::from_secs(1)).unwrap();
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        assert!(!fake.is_on(PANEL));
+    }
+
+    #[test]
+    fn the_manual_command_turns_the_panel_on_without_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = macbook();
+        let g = DisplayGuard::new(fake.clone(), Some(dir.path().join("displays-off.json")));
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, Instant::now());
+        assert!(!fake.is_on(PANEL));
+        let said = builtin_on(fake.as_ref(), dir.path(), SystemTime::now()).unwrap();
+        assert!(fake.is_on(PANEL), "{said}");
+        // The running agent does not turn it off again.
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, Instant::now());
+        assert!(fake.is_on(PANEL));
+    }
+
+    #[test]
+    fn the_manual_command_reports_a_system_without_control() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDisplayPower::unavailable("no call");
+        assert!(builtin_on(&fake, dir.path(), SystemTime::now()).is_err());
+        let none = FakeDisplayPower::new([]);
+        assert!(builtin_on(&none, dir.path(), SystemTime::now()).is_err());
     }
 }

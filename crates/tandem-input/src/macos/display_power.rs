@@ -5,8 +5,16 @@
 //! It is resolved with `dlsym` at run time, like `monitor-ddc`'s `IOAVService`: a macOS without
 //! it still loads the binary and reports display control as unavailable.
 //!
-//! Scope `kCGConfigureForSession`: a display left off by a crash comes back at the latest when
-//! the user logs out; the agent turns it back on long before (at start-up).
+//! Scopes. External displays go off `kCGConfigureForSession` (T-341): left off by a crash, they
+//! come back at the latest when the user logs out, and the agent turns them on at start-up. The
+//! built-in display goes off `kCGConfigureForAppOnly` (T-374): macOS gives it back when this very
+//! process ends, even if it is killed, so a dead agent never leaves the Mac without its screen;
+//! if the system does not honour that scope for a disabled display, the change is repeated
+//! `ForSession`. Turning a display on tries `ForSession` and then `Permanently`.
+//!
+//! A display that is off is missing from `CGGetOnlineDisplayList`, so the list of every display
+//! comes from SkyLight's `CGSGetDisplayList`, which keeps the disabled ones (T-374): without it
+//! the agent could not even see the built-in display it had turned off.
 
 use std::ffi::{CStr, c_void};
 use std::sync::OnceLock;
@@ -21,7 +29,7 @@ use objc2_core_graphics::{
 
 use crate::displays::{
     BuiltinState, DisplayControl, DisplayPower, DisplayPowerError, PowerDisplay, SystemDisplay,
-    mac_display_key,
+    mac_display_key, with_disabled,
 };
 
 /// Maximum number of displays requested from CoreGraphics; plenty for a desktop.
@@ -32,6 +40,7 @@ const NO_DISPLAY: CGDirectDisplayID = 0;
 
 const SKYLIGHT: &CStr = c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight";
 const SYMBOL: &CStr = c"CGSConfigureDisplayEnabled";
+const LIST_SYMBOL: &CStr = c"CGSGetDisplayList";
 
 /// `CGError CGSConfigureDisplayEnabled(CGDisplayConfigRef, CGDirectDisplayID, bool)`.
 // SAFETY: only a type; each call says why it is sound.
@@ -61,6 +70,30 @@ fn configure_enabled() -> Option<ConfigureEnabledFn> {
     // SAFETY: the address comes from `dlsym` of this symbol, which has this C signature (the one
     // display utilities declare); data and function pointers have the same size on Apple targets.
     Some(unsafe { std::mem::transmute::<*mut c_void, ConfigureEnabledFn>(addr as *mut c_void) })
+}
+
+/// `CGError CGSGetDisplayList(uint32_t max, CGDirectDisplayID *ids, uint32_t *count)`: every
+/// display the window server knows, the disabled ones too.
+// SAFETY: only a type; each call says why it is sound.
+type DisplayListFn = unsafe extern "C" fn(u32, *mut CGDirectDisplayID, *mut u32) -> i32;
+
+fn display_list() -> Option<DisplayListFn> {
+    static ADDR: OnceLock<Option<usize>> = OnceLock::new();
+    let addr = (*ADDR.get_or_init(|| resolve(SKYLIGHT, LIST_SYMBOL)))?;
+    // SAFETY: the address comes from `dlsym` of this symbol, which has this C signature;
+    // data and function pointers have the same size on Apple targets.
+    Some(unsafe { std::mem::transmute::<*mut c_void, DisplayListFn>(addr as *mut c_void) })
+}
+
+/// The ids of every display, the disabled ones included, or `None` without the SkyLight call.
+fn all_display_ids() -> Option<Vec<CGDirectDisplayID>> {
+    let list = display_list()?;
+    let mut ids: [CGDirectDisplayID; MAX_DISPLAYS] = [0; MAX_DISPLAYS];
+    let mut count: u32 = 0;
+    // SAFETY: `ids` has room for `MAX_DISPLAYS` and `count` is a valid u32; the call writes no
+    // more than it is told.
+    let err = unsafe { list(MAX_DISPLAYS as u32, ids.as_mut_ptr(), &mut count) };
+    (err == CGError::Success.0).then(|| ids[..(count as usize).min(MAX_DISPLAYS)].to_vec())
 }
 
 fn failed(what: &str, err: CGError) -> DisplayPowerError {
@@ -96,17 +129,16 @@ impl DisplayPower for MacDisplayPower {
                 "this macOS does not have CGSConfigureDisplayEnabled".into(),
             ));
         };
-        let config = begin()?;
-        // SAFETY: `config` comes from a successful `CGBeginDisplayConfiguration` and has not been
-        // completed or cancelled yet; `configure` has the signature it was resolved with.
-        let err = unsafe { configure(config, id, on) };
-        if err != CGError::Success.0 {
-            cancel(config);
-            return Err(DisplayPowerError::Platform(format!(
-                "CGSConfigureDisplayEnabled({id}, {on}) failed: {err}"
-            )));
+        if on {
+            enable_display(configure, id)
+        } else {
+            apply(
+                CGConfigureOption::ForSession,
+                &format!("CGSConfigureDisplayEnabled({id}, false)"),
+                // SAFETY: `config` is open and `configure` has the signature it was resolved with.
+                |config| unsafe { configure(config, id, false) },
+            )
         }
-        complete(config)
     }
 
     fn online(&self) -> Result<Vec<SystemDisplay>, DisplayPowerError> {
@@ -120,23 +152,33 @@ impl DisplayPower for MacDisplayPower {
             return Err(failed("CGGetOnlineDisplayList", err));
         }
         let count = (count as usize).min(MAX_DISPLAYS);
-        Ok(ids[..count]
+        let online = ids[..count].to_vec();
+        let all = match all_display_ids() {
+            Some(all) => with_disabled(&online, &all),
+            None => online.clone(),
+        };
+        Ok(all
             .iter()
             .map(|&id| {
                 let mirror = CGDisplayMirrorsDisplay(id);
                 let mirror_of = (mirror != NO_DISPLAY).then_some(mirror);
-                SystemDisplay {
-                    id,
-                    key: mac_display_key(
-                        CGDisplayVendorNumber(id),
-                        CGDisplayModelNumber(id),
-                        CGDisplaySerialNumber(id),
-                    ),
-                    builtin: CGDisplayIsBuiltin(id),
-                    enabled: CGDisplayIsActive(id) || mirror_of.is_some(),
-                    mirror_of,
-                    main: CGDisplayIsMain(id),
-                }
+                let key = mac_display_key(
+                    CGDisplayVendorNumber(id),
+                    CGDisplayModelNumber(id),
+                    CGDisplaySerialNumber(id),
+                );
+                (id, key, mirror_of)
+            })
+            // A disabled display is known by its EDID identity; the empty ids of displays that
+            // never existed (4 and 5 on the user's Mac) are not displays.
+            .filter(|(id, key, _)| online.contains(id) || key.is_some() || CGDisplayIsBuiltin(*id))
+            .map(|(id, key, mirror_of)| SystemDisplay {
+                id,
+                key,
+                builtin: CGDisplayIsBuiltin(id),
+                enabled: CGDisplayIsActive(id) || mirror_of.is_some(),
+                mirror_of,
+                main: CGDisplayIsMain(id),
             })
             .collect())
     }
@@ -152,38 +194,70 @@ impl DisplayPower for MacDisplayPower {
             ));
         };
         let on = CGDisplayIsActive(id) || CGDisplayMirrorsDisplay(id) != NO_DISPLAY;
-        let config = begin()?;
+        // One change per configuration (T-374): enabling a display and unmirroring it in the same
+        // configuration is what macOS refused with 1001 (`CGCompleteDisplayConfiguration`), and a
+        // display that is off cannot be mirrored or unmirrored before it is back.
+        if state != BuiltinState::Off && !on {
+            enable_display(configure, id)?;
+        }
         let master = match state {
             BuiltinState::Mirror(of) => of,
             BuiltinState::Off | BuiltinState::Own => NO_DISPLAY,
         };
-        // Turned on first (a display that is off cannot be set to mirror), then its mirror, and
-        // only then off: everything lands in one configuration.
-        let mut steps: Vec<(&str, i32)> = Vec::new();
-        if state != BuiltinState::Off && !on {
-            // SAFETY: `config` comes from a successful `CGBeginDisplayConfiguration` and has not
-            // been completed or cancelled yet; `configure` has the signature it was resolved with.
-            steps.push(("CGSConfigureDisplayEnabled", unsafe {
-                configure(config, id, true)
-            }));
+        if CGDisplayMirrorsDisplay(id) != master && (state != BuiltinState::Off || on) {
+            apply(
+                CGConfigureOption::ForSession,
+                &format!("CGConfigureDisplayMirrorOfDisplay({id}, {state:?})"),
+                // SAFETY: `config` is open; a null master leaves the display unmirrored.
+                |config| unsafe { CGConfigureDisplayMirrorOfDisplay(config, id, master) }.0,
+            )?;
         }
-        // SAFETY: as above; a null master leaves the display unmirrored.
-        let err = unsafe { CGConfigureDisplayMirrorOfDisplay(config, id, master) };
-        steps.push(("CGConfigureDisplayMirrorOfDisplay", err.0));
         if state == BuiltinState::Off && on {
-            // SAFETY: as above.
-            steps.push(("CGSConfigureDisplayEnabled", unsafe {
-                configure(config, id, false)
-            }));
+            disable_builtin(configure, id)?;
         }
-        if let Some((what, err)) = steps.into_iter().find(|(_, e)| *e != CGError::Success.0) {
-            cancel(config);
-            return Err(DisplayPowerError::Platform(format!(
-                "{what}({id}, {state:?}) failed: {err}"
-            )));
-        }
-        complete(config)
+        Ok(())
     }
+}
+
+/// Turns a display on: for the session and, if macOS refuses, permanently.
+fn enable_display(configure: ConfigureEnabledFn, id: u32) -> Result<(), DisplayPowerError> {
+    let what = format!("CGSConfigureDisplayEnabled({id}, true)");
+    // SAFETY: `config` is open and `configure` has the signature it was resolved with.
+    let turn_on = |config| unsafe { configure(config, id, true) };
+    match apply(CGConfigureOption::ForSession, &what, turn_on) {
+        Ok(()) => Ok(()),
+        Err(first) => apply(CGConfigureOption::Permanently, &what, turn_on).map_err(|second| {
+            DisplayPowerError::Platform(format!("{first}; permanently: {second}"))
+        }),
+    }
+}
+
+/// Turns the built-in display off for the life of this process (`ForAppOnly`): when the agent
+/// ends, killed or not, macOS gives it back. It checks that the change took and, if it did not,
+/// repeats it for the session.
+fn disable_builtin(configure: ConfigureEnabledFn, id: u32) -> Result<(), DisplayPowerError> {
+    let what = format!("CGSConfigureDisplayEnabled({id}, false)");
+    // SAFETY: `config` is open and `configure` has the signature it was resolved with.
+    let turn_off = |config| unsafe { configure(config, id, false) };
+    if apply(CGConfigureOption::ForAppOnly, &what, turn_off).is_ok() && !CGDisplayIsActive(id) {
+        return Ok(());
+    }
+    apply(CGConfigureOption::ForSession, &what, turn_off)
+}
+
+/// One display configuration: `change` edits it and, if it says `0`, it is completed with `scope`.
+fn apply(
+    scope: CGConfigureOption,
+    what: &str,
+    change: impl FnOnce(CGDisplayConfigRef) -> i32,
+) -> Result<(), DisplayPowerError> {
+    let config = begin()?;
+    let err = change(config);
+    if err != CGError::Success.0 {
+        cancel(config);
+        return Err(DisplayPowerError::Platform(format!("{what} failed: {err}")));
+    }
+    complete(config, scope)
 }
 
 fn begin() -> Result<CGDisplayConfigRef, DisplayPowerError> {
@@ -201,10 +275,10 @@ fn cancel(config: CGDisplayConfigRef) {
     let _ = unsafe { CGCancelDisplayConfiguration(config) };
 }
 
-fn complete(config: CGDisplayConfigRef) -> Result<(), DisplayPowerError> {
+fn complete(config: CGDisplayConfigRef, scope: CGConfigureOption) -> Result<(), DisplayPowerError> {
     // SAFETY: `config` comes from a successful `CGBeginDisplayConfiguration`; completing it
     // releases it, and it is used no more.
-    let err = unsafe { CGCompleteDisplayConfiguration(config, CGConfigureOption::ForSession) };
+    let err = unsafe { CGCompleteDisplayConfiguration(config, scope) };
     if err != CGError::Success {
         return Err(failed("CGCompleteDisplayConfiguration", err));
     }

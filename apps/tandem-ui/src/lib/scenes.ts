@@ -2,7 +2,7 @@
 // (`F-NewScene`). Pure.
 
 import { shortMonitor } from "./monitors";
-import type { Machine, SceneJson } from "./model";
+import type { BuiltinMode, Machine, SceneJson } from "./model";
 import { formatAccel, isKey } from "./shortcuts";
 import type { MonitorUi, SceneView } from "./store/types";
 
@@ -72,6 +72,8 @@ export interface Draft {
   name: string;
   picks: Record<string, Pick>;
   shortcut: string[];
+  /** The built-in display mode of each Mac in this scene; what is missing follows the desk (T-374). */
+  builtin: Partial<Record<Machine, BuiltinMode>>;
   /** What the screen does not edit (arrangement, required machine, icon) is preserved. */
   base: SceneJson | null;
 }
@@ -86,14 +88,19 @@ export function compatible(monitors: MonitorUi[]): MonitorUi[] {
 
 /** Draft of a new scene: each compatible monitor, unchanged. */
 export function newDraft(monitors: MonitorUi[]): Draft {
-  return { id: null, name: "", picks: Object.fromEntries(compatible(monitors).map((m) => [m.id, "keep" as Pick])), shortcut: [], base: null };
+  return { id: null, name: "", picks: Object.fromEntries(compatible(monitors).map((m) => [m.id, "keep" as Pick])), shortcut: [], builtin: {}, base: null };
 }
 
 export function draftOf(s: SceneView, monitors: MonitorUi[]): Draft {
   const picks: Record<string, Pick> = Object.fromEntries(compatible(monitors).map((m) => [m.id, "keep" as Pick]));
   // A scene monitor that is not visible today is preserved: editing the name does not delete it.
   for (const { monitor, machine } of s.monitors) picks[monitor] = machine;
-  return { id: s.id, name: s.name, picks, shortcut: s.shortcut, base: s.raw };
+  const builtin: Partial<Record<Machine, BuiltinMode>> = {};
+  for (const m of ["a", "b"] as const) {
+    const mode = s.raw?.builtin_display?.[m];
+    if (mode) builtin[m] = mode;
+  }
+  return { id: s.id, name: s.name, picks, shortcut: s.shortcut, builtin, base: s.raw };
 }
 
 export type Problem = { field: "name" | "shortcut"; text: string };
@@ -111,5 +118,5 @@ export function problemOf(d: Draft, others: SceneView[]): Problem | null {
 /** The scene that is saved: what was edited on top of what it already had. A new one goes without an id: the agent gives it one. */
 export function sceneOf(d: Draft): SceneJson {
   const monitors = Object.entries(d.picks).flatMap(([monitor, p]) => (p === "keep" ? [] : [[monitor, p] as [string, Machine]]));
-  return { id: d.id ?? "", name: d.name.trim(), icon: d.base?.icon, monitors, layout: d.base?.layout ?? null, require_on: d.base?.require_on ?? null, ...(d.base?.both_on ? { both_on: true } : {}), shortcut: d.shortcut };
+  return { id: d.id ?? "", name: d.name.trim(), icon: d.base?.icon, monitors, layout: d.base?.layout ?? null, require_on: d.base?.require_on ?? null, ...(d.base?.both_on ? { both_on: true } : {}), ...(d.builtin.a || d.builtin.b || d.base?.builtin_display ? { builtin_display: { a: d.builtin.a ?? null, b: d.builtin.b ?? null } } : {}), shortcut: d.shortcut };
 }

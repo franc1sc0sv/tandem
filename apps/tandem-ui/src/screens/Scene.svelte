@@ -6,6 +6,7 @@
   import { KEEP_WALL, previewWall } from "../lib/monitors";
   import { formatHash } from "../lib/routes";
   import { codesOfAccel, compatible, draftOf, newDraft, problemOf, sceneOf, shortcutText, type Draft, type Pick } from "../lib/scenes";
+  import type { BuiltinMode, Machine } from "../lib/model";
   import { readCombo } from "../lib/shortcuts";
   import Button from "../ui/Button.svelte";
 
@@ -46,6 +47,24 @@
 
   const optionsOf = (): { value: Pick; label: string; color: string }[] => [...machines.map((m) => ({ value: m.id as Pick, label: m.name, color: m.color })), { value: "keep", label: "Keep as is", color: "#6a6d76" }];
   const wallFor = (p: Pick) => (p === "keep" ? KEEP_WALL : previewWall(desk.machines[p]?.color ?? "#9a9da6"));
+
+  // The built-in display of each Mac while this scene is the active one (T-374): the desk's mode
+  // unless the scene says otherwise. "On" is `extended`, "Off" is `external-only`.
+  const BUILTIN_CHOICES: { value: BuiltinMode | ""; label: string }[] = [
+    { value: "", label: "As the desk" },
+    { value: "external-only", label: "Off" },
+    { value: "extended", label: "On" },
+    { value: "mirror", label: "Mirror" },
+  ];
+  const macs = $derived((["a", "b"] as const).flatMap((m) => (desk.machines[m]?.builtinDisplay !== undefined ? [{ id: m, name: desk.machines[m].name }] : [])));
+
+  function chooseBuiltin(machine: Machine, mode: BuiltinMode | "") {
+    if (!draft) return;
+    const builtin = { ...draft.builtin };
+    if (mode === "") delete builtin[machine];
+    else builtin[machine] = mode;
+    draft = { ...draft, builtin };
+  }
 
   function choose(monitor: string, p: Pick) {
     if (draft) draft = { ...draft, picks: { ...draft.picks, [monitor]: p } };
@@ -124,6 +143,18 @@
                 >
               {/each}
             </div>
+          </div>
+        {/each}
+        {#each macs as m (m.id)}
+          {@const now = d.builtin[m.id] ?? ""}
+          <div class="f" data-testid="scene-builtin-{m.id}">
+            <span class="lbl">Built-in display of {m.name}</span>
+            <div class="seg" role="radiogroup" aria-label="Built-in display of {m.name} in this scene">
+              {#each BUILTIN_CHOICES as o (o.value)}
+                <button type="button" role="radio" class="sb" class:on={o.value === now} aria-checked={o.value === now} tabindex={o.value === now ? 0 : -1} onclick={() => chooseBuiltin(m.id, o.value)}>{o.label}</button>
+              {/each}
+            </div>
+            <span class="mut note">While this scene is active. Without a monitor showing {m.name}, the built-in display is always on.</span>
           </div>
         {/each}
         <div class="f">

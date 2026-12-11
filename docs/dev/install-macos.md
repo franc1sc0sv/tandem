@@ -243,6 +243,25 @@ notarizes and staples the ticket; Gatekeeper opens the app without asking and pr
 permissions survive updates. Without notarization credentials, it signs but does not
 notarize.
 
+## The built-in display is stuck off (T-374)
+
+Tandem turns the MacBook's built-in display off while an external monitor shows the Mac
+(`[builtin_display]`, default `external-only`), and back on when no external display shows the
+Mac, when the agent exits and when it starts. If it is ever off and nothing brings it back, from
+the Mac itself, in order:
+
+1. Menu bar icon of Tandem, "Turn on built-in display".
+2. In a terminal (it does not need the agent, which may be stuck):
+   `/Applications/Tandem.app/Contents/MacOS/tandemd --builtin-on`. It also writes
+   `~/Library/Application Support/Tandem/builtin-hold`, so a running agent leaves the display on
+   for an hour; delete that file to give control back to Tandem sooner.
+3. Quit Tandem (or `launchctl bootout gui/$(id -u)/com.franc1sc0sv.tandem.tandemd`): the agent
+   turns it back on at exit, and macOS gives it back by itself when the agent process ends.
+4. Last resort: log out and in again (the change is per session).
+
+A scene can set the mode too (Monitors, edit scene, "Built-in display of ..."): a "Mac alone"
+scene with "On" and a "Work" scene with "Off".
+
 ## Uninstall
 
 ```sh
