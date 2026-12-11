@@ -17,6 +17,7 @@ use tandem_proto::{
 };
 use tokio::sync::{broadcast, mpsc, watch};
 
+mod audit;
 mod cursor;
 mod displays;
 mod env;
@@ -156,6 +157,9 @@ pub struct Agent {
     /// the agent never keeps the capture channel open: when the capture dies the channel closes
     /// and the engine rebuilds it; the handle then fails to upgrade and the command is refused.
     synthetic: Mutex<Option<crate::input::WeakCaptureSink>>,
+    /// This agent's audit journal (T-376). Without one it writes to the process's (`None` in
+    /// tests, where two agents share a process and each may have its own).
+    journal: Option<Arc<tandem_journal::Journal>>,
     /// This process, to announce it in the capabilities.
     process: tandem_proto::ProcessInfo,
     /// The desk's monitors: channels, owners and what each owner read (T-110).
@@ -442,6 +446,7 @@ impl Agent {
             local_network_checks: watch::Sender::new(0),
             lock_requests: watch::Sender::new((0, false)),
             synthetic: Mutex::new(None),
+            journal: None,
             process,
             monitors,
             // Without backends nothing is found; [`Agent::with_env_host`] sets the real one.
@@ -696,6 +701,10 @@ impl Agent {
                 }
                 let on = desk.modules.get(me, id.as_str()) != Some(false);
                 if s.set(id, on) {
+                    self.audit(
+                        "module.changed",
+                        tandem_journal::json!({"module": id.as_str(), "enabled": on}),
+                    );
                     tracing::info!(module = ?id, enabled = on, "module changed");
                     changed = true;
                 }
@@ -1495,6 +1504,13 @@ impl Agent {
             Ok(p) => p,
             Err(e) => return Reply::Rejected(e.to_string()),
         };
+        self.audit(
+            "txn.requested",
+            tandem_journal::json!({
+                "txn": txn, "what": what, "steps": plan.steps.len(),
+                "scene": scene.as_ref().map(|s| s.id.clone()),
+            }),
+        );
         tracing::info!(txn, what, steps = plan.steps.len(), "transaction");
         tokio::spawn(async move {
             let agent = busy.0.clone();
@@ -1509,6 +1525,13 @@ impl Agent {
             if let (Some(run), Ok(_)) = (&scene, &outcome) {
                 state.scene = Some(run.id.clone());
             }
+            agent.audit(
+                "txn.outcome",
+                tandem_journal::json!({
+                    "txn": txn, "ok": outcome.is_ok(),
+                    "error": outcome.as_ref().err().map(ToString::to_string),
+                }),
+            );
             match &outcome {
                 Ok(_) => tracing::info!(txn, "transaction applied"),
                 Err(e) => tracing::warn!(txn, "transaction failed: {e}"),

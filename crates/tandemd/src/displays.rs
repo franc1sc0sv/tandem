@@ -251,6 +251,10 @@ impl DisplayGuard {
     /// Start-up: what a previous run left off (it crashed or was killed) is turned back on.
     pub fn restore_saved(&self) {
         if let Some(b) = self.builtin_file().as_deref().and_then(load_builtin) {
+            tandem_journal::record(
+                "display.builtin",
+                tandem_journal::json!({"cause": "restore_after_previous_run"}),
+            );
             tracing::info!("putting the built-in display back as a previous run found it");
             lock(&self.inner).builtin = Some(b);
             self.restore_builtin();
@@ -429,6 +433,13 @@ impl DisplayGuard {
             }
             match self.enable(d) {
                 Ok(()) => {
+                    tandem_journal::record(
+                        "display.state",
+                        tandem_journal::json!({
+                            "monitor": monitor, "on": true, "cause": "monitor_shows_this_machine",
+                            "failures": retry.map(|r| r.failures),
+                        }),
+                    );
                     match retry {
                         Some(r) => tracing::info!(
                             monitor,
@@ -508,6 +519,12 @@ impl DisplayGuard {
             self.save(inner);
             return Err(format!("could not turn it off: {e}"));
         }
+        tandem_journal::record(
+            "display.state",
+            tandem_journal::json!({
+                "monitor": monitor, "on": false, "cause": "monitor_shows_the_other_machine",
+            }),
+        );
         tracing::info!(monitor, "display off: the monitor shows the other machine");
         Ok(())
     }
@@ -558,6 +575,12 @@ impl DisplayGuard {
         match self.power.set_builtin(builtin.id, want) {
             Ok(()) => {
                 if inner.builtin_set != Some(want) {
+                    tandem_journal::record(
+                        "display.builtin",
+                        tandem_journal::json!({
+                            "mode": mode.as_str(), "state": format!("{want:?}"), "id": builtin.id,
+                        }),
+                    );
                     tracing::info!(mode = mode.as_str(), state = ?want, "built-in display set");
                 }
                 inner.builtin_set = Some(want);

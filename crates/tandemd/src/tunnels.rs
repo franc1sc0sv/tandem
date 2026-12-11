@@ -243,6 +243,13 @@ pub async fn handle(agent: &Arc<Agent>, client: Option<ClientKind>, cmd: UiComma
                 Ok(t) => t,
                 Err(e) => return Reply::Rejected(e.to_string()),
             };
+            agent.audit(
+                "tunnel.open",
+                tandem_journal::json!({
+                    "tunnel": tunnel.id.to_string(), "target": tunnel.target,
+                    "title": tunnel.title, "client": format!("{:?}", tunnel.opened_by.kind),
+                }),
+            );
             let mut skipped = Vec::new();
             let mut history_secrets = Vec::new();
             if let Some(ws) = workspace {
@@ -274,7 +281,13 @@ pub async fn handle(agent: &Arc<Agent>, client: Option<ClientKind>, cmd: UiComma
             }
             agent.workspaces().forget(id);
             match agent.tunnels().origin.close(id).await {
-                Ok(()) => Reply::Done,
+                Ok(()) => {
+                    agent.audit(
+                        "tunnel.close",
+                        tandem_journal::json!({"tunnel": id.to_string()}),
+                    );
+                    Reply::Done
+                }
                 Err(e) => Reply::Rejected(e.to_string()),
             }
         }
@@ -309,8 +322,25 @@ pub async fn handle(agent: &Arc<Agent>, client: Option<ClientKind>, cmd: UiComma
             if client.is_none() {
                 return Reply::Rejected(CLIENTS_ONLY.into());
             }
+            // Only the program, never the arguments or the environment: they may hold secrets.
+            let program = spec
+                .cmd
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            let (shell, args, pty) = (spec.shell.clone(), spec.args.len(), spec.pty.is_some());
             match agent.tunnels().origin.exec(tunnel, spec).await {
-                Ok(p) => Reply::Process(Box::new(p)),
+                Ok(p) => {
+                    agent.audit(
+                        "tunnel.exec",
+                        tandem_journal::json!({
+                            "tunnel": tunnel.to_string(), "process": format!("{:?}", p.id),
+                            "program": program, "args": args, "shell": shell, "pty": pty,
+                        }),
+                    );
+                    Reply::Process(Box::new(p))
+                }
                 Err(e) => Reply::Rejected(e.to_string()),
             }
         }

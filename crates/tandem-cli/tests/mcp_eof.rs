@@ -29,6 +29,7 @@ async fn api() -> (Api<DuplexStream>, Framed<DuplexStream>) {
     let ctx = Context {
         cwd: None,
         session: "eof".into(),
+        log_dir: None,
     };
     (Api::new(client, ctx), greet.await.unwrap())
 }

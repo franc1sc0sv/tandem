@@ -34,6 +34,8 @@ pub struct Context {
     pub cwd: Option<PathBuf>,
     /// The session that opens tunnels (`CLAUDE_SESSION_ID` or the client's name).
     pub session: String,
+    /// The agent's log directory, for `logs` (read from disk, the agent is not asked).
+    pub log_dir: Option<PathBuf>,
 }
 
 /// How long to wait at most for new output in `output`.
@@ -259,6 +261,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Api<S> {
         let a = Args(&args);
         match name {
             "machines" => self.machines().await,
+            "logs" => self.logs(&a),
             "resources" => self.resources(&a).await,
             "monitors" => self.monitors().await,
             "monitor_switch" => {
@@ -503,6 +506,89 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Api<S> {
             }
             other => Err(ToolError::Unknown(other.into())),
         }
+    }
+
+    /// The audit journal of this machine, read from the files (T-376).
+    fn logs(&self, a: &Args<'_>) -> Result<Value, ToolError> {
+        use tandem_journal::{bundle, clock, query};
+
+        let dir = self
+            .ctx
+            .log_dir
+            .clone()
+            .ok_or_else(|| ToolError::Agent("the log directory is unknown".into()))?;
+        let now = clock::now_ms();
+        let when = |k: &str| -> Result<Option<u64>, ToolError> {
+            a.str(k)
+                .map(|s| clock::parse_when(s, now).map_err(ToolError::Args))
+                .transpose()
+        };
+        let until = when("until")?;
+        if a.flag("bundle") {
+            // A bundle without a window is the last day: the whole history is not a diagnosis.
+            let since = when("since")?.unwrap_or(now.saturating_sub(86_400_000));
+            let mut sections =
+                bundle::collect("local", &dir.join("journal"), &dir, Some(since), until);
+            let found = query::journal(
+                &dir.join("journal"),
+                &query::Query {
+                    since: Some(since),
+                    until,
+                    ..query::Query::default()
+                },
+            );
+            sections.insert(
+                0,
+                bundle::Section::new(
+                    "manifest",
+                    serde_json::to_vec_pretty(&json!({
+                        "created": clock::rfc3339(now),
+                        "since": clock::rfc3339(since),
+                        "until": until.map(clock::rfc3339),
+                        "records": found.lines.len(),
+                        "skipped_lines": found.skipped,
+                        "peer": "not collected: run `tandem logs --bundle` on the other machine \
+                                 and read both files with `zcat`",
+                    }))
+                    .unwrap_or_default(),
+                ),
+            );
+            let out = a.str("out").map_or_else(
+                || PathBuf::from(format!("tandem-logs-{}.gz", clock::compact(now))),
+                PathBuf::from,
+            );
+            bundle::write(&out, &sections).map_err(|e| ToolError::Agent(e.to_string()))?;
+            return Ok(json!({"bundle": out.display().to_string(), "records": found.lines.len()}));
+        }
+        let since = when("since")?.unwrap_or(now.saturating_sub(3_600_000));
+        let tail = match a.int("tail") {
+            Some(0) => None,
+            Some(n) => Some(n as usize),
+            None => Some(200),
+        };
+        let found = query::journal(
+            &dir.join("journal"),
+            &query::Query {
+                since: Some(since),
+                until,
+                events: a
+                    .str("event")
+                    .map(|e| {
+                        e.split(',')
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                tail,
+            },
+        );
+        let records: Vec<Value> = found
+            .lines
+            .iter()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        Ok(json!({"count": records.len(), "skipped_lines": found.skipped, "records": records}))
     }
 
     async fn caps(&mut self) -> Result<tandem_proto::DeskCapabilities, ToolError> {

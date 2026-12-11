@@ -31,6 +31,15 @@ impl Exit {
         }
     }
 
+    fn kind(&self) -> &'static str {
+        match self {
+            Exit::Stopped(_) => "stopped",
+            Exit::Failed(_) => "failed",
+            Exit::Panicked => "panicked",
+            Exit::SessionEnd(_) => "session_end",
+        }
+    }
+
     /// Writes the exit line (an error for a non-zero code) and returns the code.
     pub fn log(&self) -> i32 {
         let code = self.code();
@@ -39,8 +48,14 @@ impl Exit {
         } else {
             tracing::error!("{self}");
         }
+        // The journal first and durably (T-376): what ended the agent, with its code.
+        tandem_journal::record_durable(
+            "agent.exit",
+            tandem_journal::json!({"code": code, "kind": self.kind(), "reason": self.to_string()}),
+        );
         // The log is written by a thread of its own: the line must be on disk before exit.
         crate::logging::flush();
+        tandem_journal::flush();
         code
     }
 }

@@ -141,6 +141,9 @@ pub struct AgentConfig {
     pub power: PowerConfig,
     #[serde(default)]
     pub input: InputConfig,
+    /// How much of the logs and the audit journal is kept (T-376).
+    #[serde(default, skip_serializing_if = "LogsConfig::is_default")]
+    pub logs: LogsConfig,
     /// Version of the shared desk, which syncs with the other machine
     /// ([`tandem_core::DeskVersion`]). Written by the agent; 0 = never changed since it was
     /// generated.
@@ -362,6 +365,43 @@ impl TryFrom<PowerRaw> for PowerConfig {
 impl PowerConfig {
     pub fn peer_lost_after(&self) -> Duration {
         Duration::from_secs(self.peer_lost_after_secs)
+    }
+}
+
+/// What `[logs]` keeps on disk (T-376): oldest files go first once a cap is passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LogsConfig {
+    /// Total size of the audit journal (`logs/journal/`), in MB.
+    pub journal_max_mb: u64,
+    /// Total size of the text logs (`tandemd*.log*`), in MB.
+    pub text_max_mb: u64,
+    /// Days a log file is kept, whatever the caps say.
+    pub max_age_days: u64,
+}
+
+impl Default for LogsConfig {
+    fn default() -> Self {
+        Self {
+            journal_max_mb: 200,
+            text_max_mb: 100,
+            max_age_days: 30,
+        }
+    }
+}
+
+impl LogsConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// A zero would delete the logs the moment they close: it counts as 1.
+    pub fn journal_policy(&self) -> tandem_journal::retention::Policy {
+        tandem_journal::retention::Policy::mb(self.journal_max_mb.max(1), self.max_age_days.max(1))
+    }
+
+    pub fn text_policy(&self) -> tandem_journal::retention::Policy {
+        tandem_journal::retention::Policy::mb(self.text_max_mb.max(1), self.max_age_days.max(1))
     }
 }
 

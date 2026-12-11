@@ -168,6 +168,7 @@ impl McpClient {
         let ctx = Context {
             cwd: Some(cwd.to_owned()),
             session: "claude-e2e".into(),
+            log_dir: None,
         };
         tokio::spawn(async move {
             let mut api = Api::new(client, ctx);

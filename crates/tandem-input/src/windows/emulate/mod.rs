@@ -367,6 +367,10 @@ impl<S: InputSink> Emulator<S> {
             CursorState::Hidden if !self.forced => {
                 self.sink.force_cursor(true)?;
                 self.forced = true;
+                tandem_journal::record(
+                    "input.cursor.force",
+                    tandem_journal::json!({"action": "force_on", "cause": "hidden"}),
+                );
                 Ok(())
             }
             CursorState::Hidden => {
@@ -379,6 +383,10 @@ impl<S: InputSink> Emulator<S> {
                         "the cursor is hidden although MouseKeys was on; applying it again"
                     );
                 }
+                tandem_journal::record(
+                    "input.cursor.force",
+                    tandem_journal::json!({"action": "repair", "cause": "hidden_again", "streak": self.streak}),
+                );
                 // `force_cursor(true)` is idempotent while ours is on: off and on again.
                 self.sink.force_cursor(false)?;
                 self.sink.force_cursor(true)
@@ -391,6 +399,10 @@ impl<S: InputSink> Emulator<S> {
                     self.logged.1 = true;
                     tracing::info!("the cursor is suppressed (touch or pen); sending mouse input");
                 }
+                tandem_journal::record(
+                    "input.cursor.force",
+                    tandem_journal::json!({"action": "nudge", "cause": "suppressed", "streak": self.streak}),
+                );
                 self.nudge(now)
             }
         }
@@ -406,6 +418,10 @@ impl<S: InputSink> Emulator<S> {
         let wait = CURSOR_CHECK_EVERY * (1u32 << self.streak.min(16));
         self.next_repair = Some(now + wait);
         if self.streak == MAX_CURSOR_REPAIRS {
+            tandem_journal::record(
+                "input.cursor.force",
+                tandem_journal::json!({"action": "gave_up", "repairs": self.streak}),
+            );
             tracing::warn!(
                 repairs = self.streak,
                 "the cursor stays hidden; the watchdog stops until it is drawn or the focus comes back"

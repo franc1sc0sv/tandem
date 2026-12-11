@@ -90,6 +90,10 @@ impl<C: CursorBackend> Grab<C> {
                 inner.hidden = true;
             }
             self.grabbed.store(true, Ordering::Release);
+            tandem_journal::record(
+                "input.grab",
+                tandem_journal::json!({"grabbed": true, "frozen": inner.frozen, "hidden": inner.hidden}),
+            );
             Ok(())
         } else {
             // First it stops swallowing: even if the rest fails, the Mac gets its
@@ -108,6 +112,13 @@ impl<C: CursorBackend> Grab<C> {
                     Err(e) => result = result.and(Err(e)),
                 }
             }
+            tandem_journal::record(
+                "input.grab",
+                tandem_journal::json!({
+                    "grabbed": false, "frozen": inner.frozen, "hidden": inner.hidden,
+                    "error": result.as_ref().err().map(ToString::to_string),
+                }),
+            );
             result
         }
     }
@@ -124,10 +135,15 @@ impl<C: CursorBackend> Grab<C> {
     pub fn warp(&self, pos: Point) -> Result<(), CaptureError> {
         let mut inner = self.lock();
         inner.backend.warp(pos)?;
-        if !self.is_grabbed() {
+        let associated = !self.is_grabbed();
+        if associated {
             inner.backend.set_frozen(false)?;
             inner.frozen = false;
         }
+        tandem_journal::record(
+            "input.cursor.warp",
+            tandem_journal::json!({"x": pos.x, "y": pos.y, "associated": associated}),
+        );
         Ok(())
     }
 
