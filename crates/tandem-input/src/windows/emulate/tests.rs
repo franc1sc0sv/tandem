@@ -894,3 +894,55 @@ fn without_set_cursor_pos_every_move_goes_as_input() {
     }
     assert_eq!(moves(&e), 5);
 }
+
+/// T-375: on Enter the cursor is drawn before the first movement, not on the watchdog's
+/// first tick: MouseKeys goes first, and the very first event finds it drawn.
+#[test]
+fn on_enter_the_cursor_is_forced_before_the_first_movement() {
+    let mut e = emu(single(1920, 1080), (10, 10));
+    e.sink_mut().no_mouse = true;
+    e.set_focus_at(true, Instant::now()).unwrap();
+    assert_eq!(e.sink().forced, vec![true]);
+    assert!(e.sink().calls.is_empty(), "nothing was injected yet");
+    assert!(!e.sink().cursor_hidden());
+}
+
+/// T-375: Windows with no mouse that ignores MouseKeys (or draws it late): on Enter, besides
+/// MouseKeys, one real mouse input goes out so Windows registers a mouse and draws the cursor.
+#[test]
+fn on_enter_a_cursor_that_stays_hidden_gets_a_mouse_input() {
+    let mut e = emu(single(1920, 1080), (10, 10));
+    e.sink_mut().no_mouse = true;
+    e.sink_mut().mousekeys_ignored = true;
+    e.set_focus_at(true, Instant::now()).unwrap();
+    assert_eq!(e.sink().forced, vec![true]);
+    assert_eq!(moves(&e), 1, "one move as input, at the real position");
+    assert_eq!(e.sink().cursor, Some((10, 10)));
+}
+
+/// T-375: with MouseKeys working, Enter sends no extra input.
+#[test]
+fn on_enter_a_cursor_that_is_drawn_after_mousekeys_gets_no_input() {
+    let mut e = emu(single(1920, 1080), (10, 10));
+    e.sink_mut().no_mouse = true;
+    e.set_focus_at(true, Instant::now()).unwrap();
+    assert_eq!(moves(&e), 0);
+}
+
+/// T-375: a suppressed cursor (touch or pen) at Enter is repaired right there, before the
+/// first movement, and the watchdog keeps running from that Enter on.
+#[test]
+fn on_enter_a_suppressed_cursor_is_repaired_at_once_and_the_watchdog_goes_on() {
+    let mut e = emu(single(1920, 1080), (10, 10));
+    e.sink_mut().suppressed = true;
+    let t0 = Instant::now();
+    e.set_focus_at(true, t0).unwrap();
+    assert!(!e.sink().suppressed);
+    assert_eq!(moves(&e), 1);
+    assert_eq!(e.cursor_repairs(), 1);
+    // Suppressed again later: the watchdog repairs it again without any event.
+    e.sink_mut().suppressed = true;
+    e.watch_at(t0 + CURSOR_CHECK_EVERY * 4).unwrap();
+    assert!(!e.sink().suppressed);
+    assert_eq!(e.cursor_repairs(), 2);
+}
