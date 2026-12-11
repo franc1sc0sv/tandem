@@ -8,7 +8,7 @@
 //! - runs them one at a time on its own thread (never two reconfigurations at once);
 //! - waits at most `timeout` for each; a call that does not come back leaves the thread
 //!   "in flight" and every later call fails at once, so the agent never hangs with it;
-//! - refuses turning a display off or mirroring it while the system is reconfiguring its
+//! - refuses turning a display off while the system is reconfiguring its
 //!   displays, or has been within the quiet period ([`ReconfigWatch`]), so Tandem never piles a
 //!   change on macOS's own. Turning one back on is the safe direction and is never refused: it
 //!   waits up to [`SETTLE_WAIT`] for the system to settle and then goes ahead (the restores at
@@ -37,7 +37,7 @@ enum Kind {
     Read,
     /// Turns a display on: waits for quiet, never refused for it.
     TurnOn,
-    /// Turns one off or mirrors it: refused while the system reconfigures.
+    /// Turns one off: refused while the system reconfigures.
     Reduce,
 }
 
@@ -183,9 +183,11 @@ impl DisplayPower for ThreadedDisplayPower {
     }
 
     fn set_builtin(&self, id: u32, state: BuiltinState) -> Result<(), DisplayPowerError> {
+        // A mirror keeps the panel showing something (and is what an exit restore may put
+        // back on a panel that is off): only turning it off is refused.
         let kind = match state {
-            BuiltinState::Own => Kind::TurnOn,
-            BuiltinState::Off | BuiltinState::Mirror(_) => Kind::Reduce,
+            BuiltinState::Own | BuiltinState::Mirror(_) => Kind::TurnOn,
+            BuiltinState::Off => Kind::Reduce,
         };
         self.call(kind, move |p| p.set_builtin(id, state))
     }
@@ -328,13 +330,15 @@ mod tests {
             "it waited for quiet first"
         );
         // The fake has no panel, so it fails, but not for the reconfiguration.
-        let own = power.set_builtin(1, BuiltinState::Own);
-        assert!(
-            own.as_ref()
-                .err()
-                .is_none_or(|e| !e.to_string().contains("reconfiguring")),
-            "{own:?}"
-        );
+        for state in [BuiltinState::Own, BuiltinState::Mirror(2)] {
+            let r = power.set_builtin(1, state);
+            assert!(
+                r.as_ref()
+                    .err()
+                    .is_none_or(|e| !e.to_string().contains("reconfiguring")),
+                "{state:?}: {r:?}"
+            );
+        }
         // Quiet comes during the wait: it goes ahead right then.
         let w = watch.clone();
         let quiet = std::thread::spawn(move || {
@@ -360,7 +364,6 @@ mod tests {
         let err = power.set_enabled(1, false).unwrap_err();
         assert!(err.to_string().contains("reconfiguring"), "{err}");
         assert!(power.set_builtin(1, BuiltinState::Off).is_err());
-        assert!(power.set_builtin(1, BuiltinState::Mirror(2)).is_err());
         assert!(fake.calls().is_empty());
         assert!(power.online().is_ok(), "reading is not a reconfiguration");
         assert!(!power.wedged(), "a refused change is not left in flight");
