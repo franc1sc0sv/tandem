@@ -178,6 +178,12 @@ impl CursorBackend for SysCursor {
         }
     }
 
+    #[allow(deprecated)]
+    fn cursor_visible(&self) -> bool {
+        // Deprecated but the only way to read the hide counter's effect.
+        objc2_core_graphics::CGCursorIsVisible()
+    }
+
     fn warp(&mut self, pos: Point) -> Result<(), CaptureError> {
         check(
             "CGWarpMouseCursorPosition",
@@ -350,6 +356,7 @@ fn tap_thread(
     stop: Arc<AtomicBool>,
     ready: mpsc::SyncSender<Result<RunLoopHandle, CaptureError>>,
 ) {
+    let watch_grab = grab.clone();
     // It is built here because the tap port cannot change threads.
     let user_info = Box::into_raw(Box::new(TapContext {
         grab,
@@ -397,8 +404,10 @@ fn tap_thread(
     if ready.send(Ok(RunLoopHandle(run_loop.clone()))).is_err() {
         stop.store(true, Ordering::Release);
     }
+    // With the Mac's own input, the cursor must never stay hidden or the mouse dissociated (T-375).
     while !stop.load(Ordering::Acquire) {
         CFRunLoop::run_in_mode(default, RUN_SLICE_SECONDS, false);
+        watch_grab.tick();
     }
     CGEvent::tap_enable(&port, false);
     run_loop.remove_source(Some(&source), common);
@@ -435,6 +444,8 @@ impl MacCapture {
             return Err(CaptureError::Permission(missing));
         }
         let grab = Arc::new(Grab::new(SysCursor::new()));
+        // A previous run that died may have left the mouse dissociated or the cursor hidden.
+        grab.reset();
         let natural = Arc::new(AtomicBool::new(natural_scroll()));
         let stop = Arc::new(AtomicBool::new(false));
         let (thread_grab, thread_natural) = (grab.clone(), natural.clone());
