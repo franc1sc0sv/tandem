@@ -54,7 +54,7 @@ pub use workspace::{BringBackReport, CommitInfo, WorkspaceDown, WorkspaceSpec, W
 /// Protocol version. Bumped on any incompatible change to the messages.
 ///
 /// Only the same version talks: the two agents and the UI ship together.
-pub const PROTOCOL_VERSION: u16 = 53;
+pub const PROTOCOL_VERSION: u16 = 54;
 
 /// Since this version each agent announces its capabilities on connecting (T-084): an
 /// older one does not send them and cannot be spoken to as a peer.
@@ -161,9 +161,10 @@ mod tests {
     /// from its EDID) bumps to v50.
     /// T-371 (`PeerStatus::Paired::connection`, the smoothed link status the UI shows) bumps to v51.
     /// T-369 (`Arrangement::order`, the custom screen order, and `Scene::both_on`) bumps to v53.
+    /// T-374 (`Scene::builtin_display`, the built-in display mode a scene sets per machine) bumps to v54.
     #[test]
     fn version_stays_above_the_one_from_t084() {
-        assert_eq!(PROTOCOL_VERSION, 53);
+        assert_eq!(PROTOCOL_VERSION, 54);
         assert_eq!(super::CAPABILITIES_SINCE, 10);
         assert_eq!(super::SIDES_SINCE, 16);
     }

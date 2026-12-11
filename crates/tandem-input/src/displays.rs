@@ -43,6 +43,19 @@ pub fn mac_display_key(vendor: u32, model: u32, serial: u32) -> Option<DisplayKe
     })
 }
 
+/// Every display id: the online ones first, then the ones only the complete list has (T-374).
+/// macOS leaves a disabled display out of `CGGetOnlineDisplayList`, so the agent that turned the
+/// built-in display off could not see it again to turn it on.
+pub fn with_disabled(online: &[u32], all: &[u32]) -> Vec<u32> {
+    let mut ids = online.to_vec();
+    for id in all {
+        if !ids.contains(id) {
+            ids.push(*id);
+        }
+    }
+    ids
+}
+
 /// Whether this machine can turn a display off and on (T-341), for the "Monitors" module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisplayControl {
@@ -153,7 +166,13 @@ pub fn system_edids() -> Option<fn() -> Vec<Vec<u8>>> {
 pub fn system_display_power() -> std::sync::Arc<dyn DisplayPower> {
     #[cfg(target_os = "macos")]
     {
-        std::sync::Arc::new(crate::macos::display_power::MacDisplayPower::new())
+        // Every call on one thread, with a timeout and never during macOS's own reconfiguration
+        // (T-374): a Mac froze with the window server and the agent stuck on the same lock.
+        std::sync::Arc::new(crate::display_thread::ThreadedDisplayPower::new(
+            std::sync::Arc::new(crate::macos::display_power::MacDisplayPower::new()),
+            crate::display_thread::CALL_TIMEOUT,
+            Some(crate::macos::display_power::reconfig_watch()),
+        ))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -185,6 +204,7 @@ struct FakeDisplays {
     /// How many of the next changes fail before they work again.
     fail_next: u32,
     lid_closed: bool,
+    online_calls: u32,
 }
 
 impl FakeDisplayPower {
@@ -202,6 +222,7 @@ impl FakeDisplayPower {
                 builtin_calls: Vec::new(),
                 fail_next: 0,
                 lid_closed: false,
+                online_calls: 0,
             }),
         }
     }
@@ -271,6 +292,11 @@ impl FakeDisplayPower {
         }
     }
 
+    /// How many times the system was asked for its display list.
+    pub fn online_calls(&self) -> u32 {
+        self.lock().online_calls
+    }
+
     /// The lid is closed (`true`) or open.
     pub fn set_lid_closed(&self, closed: bool) {
         self.lock().lid_closed = closed;
@@ -328,7 +354,8 @@ impl DisplayPower for FakeDisplayPower {
     }
 
     fn online(&self) -> Result<Vec<SystemDisplay>, DisplayPowerError> {
-        let s = self.lock();
+        let mut s = self.lock();
+        s.online_calls += 1;
         let main = s
             .all
             .iter()
@@ -398,6 +425,13 @@ impl FakeDisplays {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_disabled_displays_join_the_online_ones_once() {
+        assert_eq!(with_disabled(&[2], &[2, 1, 3, 1]), [2, 1, 3]);
+        assert_eq!(with_disabled(&[], &[]), Vec::<u32>::new());
+        assert_eq!(with_disabled(&[5, 2], &[2]), [5, 2]);
+    }
 
     #[test]
     fn the_edid_key_comes_from_the_interface_name() {

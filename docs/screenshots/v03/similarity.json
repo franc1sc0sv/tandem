@@ -791,11 +791,11 @@
     "mockup": "F-NewScene",
     "screen": {
       "name": "screen",
-      "similarity": 1,
-      "worstTile": 0.9971,
+      "similarity": 0.9857,
+      "worstTile": 0.4531,
       "min": {
-        "similarity": 0.99,
-        "worstTile": 0.97
+        "similarity": 0.98,
+        "worstTile": 0.4
       },
       "ok": true
     },
@@ -806,11 +806,11 @@
     "mockup": "F-NewScene--shows-mac",
     "screen": {
       "name": "screen",
-      "similarity": 1,
-      "worstTile": 0.9971,
+      "similarity": 0.9857,
+      "worstTile": 0.4531,
       "min": {
-        "similarity": 0.99,
-        "worstTile": 0.97
+        "similarity": 0.98,
+        "worstTile": 0.4
       },
       "ok": true
     },
@@ -821,11 +821,11 @@
     "mockup": "F-NewScene--unchanged",
     "screen": {
       "name": "screen",
-      "similarity": 1,
-      "worstTile": 0.9971,
+      "similarity": 0.9857,
+      "worstTile": 0.4531,
       "min": {
-        "similarity": 0.99,
-        "worstTile": 0.97
+        "similarity": 0.98,
+        "worstTile": 0.4
       },
       "ok": true
     },

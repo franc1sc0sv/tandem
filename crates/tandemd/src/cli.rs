@@ -19,6 +19,8 @@ Options:
                             secure desktop (UAC, sign-in screen; needs administrator)
   --uninstall               removes the startup with the session and, with administrator,
                             the system service (leaves the configuration)
+  --builtin-on              turns this Mac's built-in display on, even if the agent is stuck, and
+                            asks a running agent to leave it on for an hour (macOS)
   --install-service         installs or refreshes only the system service (administrator)
   --uninstall-service       removes only the system service (administrator)
   links                     lists the network interfaces, their detected type, the address the
@@ -47,6 +49,9 @@ pub enum Command {
     /// `tandemd links`: diagnostics of the wired links (T-094). It uses the same paths
     /// as when running the agent.
     Links(RunArgs),
+    /// `--builtin-on` (T-374): the manual escape that lights the built-in display. The paths
+    /// are the ones of the agent, to find its state directory.
+    BuiltinOn(RunArgs),
     Help,
     Version,
 }
@@ -89,6 +94,7 @@ enum Action {
     UninstallService,
     Service,
     InputHelper,
+    BuiltinOn,
 }
 
 impl Action {
@@ -101,6 +107,7 @@ impl Action {
             Action::UninstallService => "--uninstall-service",
             Action::Service => SERVICE_FLAG,
             Action::InputHelper => HELPER_FLAG,
+            Action::BuiltinOn => "--builtin-on",
         }
     }
 }
@@ -139,6 +146,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, CliErr
                 value("--check-config", &mut check)?;
                 set_action(Action::Check)?;
             }
+            Some("--builtin-on") => set_action(Action::BuiltinOn)?,
             Some("--install") => set_action(Action::Install)?,
             Some("--uninstall") => set_action(Action::Uninstall)?,
             Some("--install-service") => set_action(Action::InstallService)?,
@@ -189,6 +197,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, CliErr
         (Some(Action::UninstallService), _) => Command::UninstallService,
         (Some(Action::Service), _) => Command::Service,
         (Some(Action::InputHelper), _) => Command::InputHelper,
+        (Some(Action::BuiltinOn), _) => Command::BuiltinOn(run),
         _ => Command::Run(run),
     })
 }
@@ -199,6 +208,25 @@ mod tests {
 
     fn p(args: &[&str]) -> Result<Command, CliError> {
         parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn builtin_on_is_an_action_that_takes_the_paths() {
+        assert_eq!(
+            p(&["--builtin-on"]),
+            Ok(Command::BuiltinOn(RunArgs::default()))
+        );
+        assert_eq!(
+            p(&["--builtin-on", "--data-dir", "d"]),
+            Ok(Command::BuiltinOn(RunArgs {
+                data_dir: Some("d".into()),
+                ..RunArgs::default()
+            }))
+        );
+        assert_eq!(
+            p(&["--builtin-on", "--install"]),
+            Err(CliError::Conflict("--builtin-on", "--install"))
+        );
     }
 
     #[test]

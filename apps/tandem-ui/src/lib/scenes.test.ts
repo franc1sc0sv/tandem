@@ -67,6 +67,19 @@ describe("scenes (D6)", () => {
     expect(sceneOf(d)).toMatchObject({ id: "", monitors: [["g5-34", "a"]], layout: null });
   });
 
+  it("a scene carries the built-in display mode of each Mac, or none (T-374)", () => {
+    const d = draftOf(sceneView(scene(), ctx), monitors);
+    expect(d.builtin).toEqual({});
+    // Without a choice nothing is sent: the scene leaves the desk's mode alone.
+    expect("builtin_display" in sceneOf(d)).toBe(false);
+    const alone = { ...d, builtin: { a: "extended" as const } };
+    expect(sceneOf(alone).builtin_display).toEqual({ a: "extended", b: null });
+    // Editing keeps the mode, and clearing it is sent as `null` so the agent forgets it.
+    const back = draftOf(sceneView(scene({ builtin_display: { a: "mirror", b: null } }), ctx), monitors);
+    expect(back.builtin).toEqual({ a: "mirror" });
+    expect(sceneOf({ ...back, builtin: {} }).builtin_display).toEqual({ a: null, b: null });
+  });
+
   it("does not allow saving without a name, with a long name or with another scene's shortcut", () => {
     const d = newDraft(monitors);
     expect(problemOf(d, [])).toEqual({ field: "name", text: "Give the scene a name" });

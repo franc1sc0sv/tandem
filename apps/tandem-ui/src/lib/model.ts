@@ -44,6 +44,8 @@ export interface SceneJson {
   require_on?: Machine | null;
   /** Both machines on without touching the arrangement (the default "Work", T-369). */
   both_on?: boolean;
+  /** What each Mac does with its built-in display while this scene is active (T-374); `null`: the desk's. */
+  builtin_display?: Record<Machine, BuiltinMode | null>;
   /** Global shortcut, with `KeyboardEvent.code` names, all keys at once. */
   shortcut: string[];
 }

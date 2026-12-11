@@ -169,6 +169,14 @@ impl BuiltinDisplays {
         .unwrap_or_default()
     }
 
+    /// The mode chosen for `side`, if any (a scene without one leaves the desk's).
+    pub fn get(&self, side: Machine) -> Option<BuiltinMode> {
+        match side {
+            Machine::A => self.a,
+            Machine::B => self.b,
+        }
+    }
+
     pub fn set(&mut self, side: Machine, mode: BuiltinMode) {
         match side {
             Machine::A => self.a = Some(mode),

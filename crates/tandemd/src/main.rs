@@ -87,9 +87,27 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+        Command::BuiltinOn(args) => {
+            return match builtin_on(args) {
+                Ok(said) => {
+                    println!("{said}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("tandemd: {e:#}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Command::Run(args) => return ExitCode::from(u8::try_from(run_hosted(args)).unwrap_or(1)),
     }
     ExitCode::SUCCESS
+}
+
+/// `tandemd --builtin-on` (T-374): the Mac's built-in display on, without asking the agent.
+fn builtin_on(args: RunArgs) -> anyhow::Result<String> {
+    let paths = Paths::resolve(args.config, args.data_dir)?;
+    tandemd::displays::builtin_on_here(&paths.data_dir).map_err(anyhow::Error::msg)
 }
 
 /// `tandemd links`: interfaces, detected type, link address and state of the paths.

@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use tandem_core::{Machine, MonitorInput};
+use tandem_core::{BuiltinMode, Config, Machine, MonitorInput, Scene};
 use tandem_input::displays::DisplayControl;
 use tokio::task::JoinHandle;
 
@@ -115,8 +115,18 @@ impl Agent {
         guard.reconcile(me, &now, &keys, t);
         self.rescue_windows(guard, &now, t);
         // The built-in display after the external ones: what it does depends on which are on.
-        guard.reconcile_builtin(self.desk().builtin_display.of(me), t);
+        let scene = self.state().scene;
+        guard.reconcile_builtin(builtin_mode(&self.desk(), scene.as_deref(), me), t);
     }
+}
+
+/// The built-in display mode of `me` now (T-374): the one the active scene sets for this machine,
+/// or the desk's when the scene sets none (or no scene is active).
+pub(super) fn builtin_mode(desk: &Config, scene: Option<&str>, me: Machine) -> BuiltinMode {
+    let active: Option<&Scene> = scene.and_then(|id| desk.scenes.iter().find(|s| s.id == id));
+    active
+        .and_then(|s| s.builtin_display.get(me))
+        .unwrap_or_else(|| desk.builtin_display.of(me))
 }
 
 /// The orchestrator's view of the displays.
@@ -223,5 +233,53 @@ async fn cursor_loop(agent: Weak<Agent>) {
         if let Some((x, y)) = guard.keep_cursor(!a.input_away()) {
             tracing::debug!(x, y, "the cursor left a screen nobody sees");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desk() -> Config {
+        let mut d = Config::default();
+        let mut alone = Scene::new("alone", "Mac alone");
+        alone.builtin_display.set(Machine::B, BuiltinMode::Extended);
+        let mut work = Scene::new("work", "Work");
+        work.builtin_display.set(Machine::A, BuiltinMode::Mirror);
+        d.scenes = vec![alone, work];
+        d
+    }
+
+    #[test]
+    fn the_active_scene_overrides_the_desk_mode_of_this_machine_only() {
+        let d = desk();
+        let me = Machine::B;
+        assert_eq!(builtin_mode(&d, None, me), BuiltinMode::ExternalOnly);
+        assert_eq!(builtin_mode(&d, Some("alone"), me), BuiltinMode::Extended);
+        // "Work" says nothing for this machine: the desk's mode.
+        assert_eq!(
+            builtin_mode(&d, Some("work"), me),
+            BuiltinMode::ExternalOnly
+        );
+        assert_eq!(
+            builtin_mode(&d, Some("work"), Machine::A),
+            BuiltinMode::Mirror
+        );
+        // A scene that no longer exists is no scene.
+        assert_eq!(
+            builtin_mode(&d, Some("gone"), me),
+            BuiltinMode::ExternalOnly
+        );
+    }
+
+    #[test]
+    fn a_scene_wins_over_a_desk_mode_that_was_chosen() {
+        let mut d = desk();
+        d.builtin_display.set(Machine::B, BuiltinMode::Mirror);
+        assert_eq!(builtin_mode(&d, None, Machine::B), BuiltinMode::Mirror);
+        assert_eq!(
+            builtin_mode(&d, Some("alone"), Machine::B),
+            BuiltinMode::Extended
+        );
     }
 }

@@ -58,6 +58,10 @@ const TRAY_WINDOW: &str = "tray";
 const MENU_OPEN: &str = "open";
 const MENU_QUIT: &str = "quit";
 const MENU_STATUS: &str = "status";
+/// The manual escape for the Mac's built-in display (T-374): it works in this process, so it does
+/// not need an agent that answers.
+#[cfg(target_os = "macos")]
+const MENU_BUILTIN_ON: &str = "builtin-on";
 
 /// A click on the icon with the mini scene open first takes focus away from it (and closes it) and
 /// then arrives as a click: without this, it would reopen instantly.
@@ -555,6 +559,17 @@ fn build_tray(app: &AppHandle) -> tauri::Result<TrayMenu> {
     let open = MenuItem::with_id(app, MENU_OPEN, "Open Tandem", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, MENU_QUIT, "Quit Tandem", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
+    #[cfg(target_os = "macos")]
+    let builtin = MenuItem::with_id(
+        app,
+        MENU_BUILTIN_ON,
+        "Turn on built-in display",
+        true,
+        None::<&str>,
+    )?;
+    #[cfg(target_os = "macos")]
+    let menu = Menu::with_items(app, &[&status, &sep, &open, &builtin, &quit])?;
+    #[cfg(not(target_os = "macos"))]
     let menu = Menu::with_items(app, &[&status, &sep, &open, &quit])?;
     let tray = TrayIconBuilder::with_id("tandem")
         .icon(Image::from_bytes(TRAY_ICON)?)
@@ -583,8 +598,24 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
     match event.id().as_ref() {
         MENU_OPEN => show_main(app),
         MENU_QUIT => app.exit(0),
+        #[cfg(target_os = "macos")]
+        MENU_BUILTIN_ON => turn_on_builtin_display(),
         _ => {}
     }
+}
+
+/// The menu's "Turn on built-in display": on its own thread, since CoreGraphics can take a moment.
+#[cfg(target_os = "macos")]
+fn turn_on_builtin_display() {
+    std::thread::spawn(|| {
+        let said = Paths::resolve(None, None)
+            .map_err(|e| e.to_string())
+            .and_then(|paths| tandemd::displays::builtin_on_here(&paths.data_dir));
+        match said {
+            Ok(said) => eprintln!("tandem-ui: {said}"),
+            Err(e) => eprintln!("tandem-ui: could not turn on the built-in display: {e}"),
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------------------
