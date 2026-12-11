@@ -39,6 +39,11 @@ pub const WAKE_HOLD: Duration = Duration::from_secs(30);
 pub const RETRY_FIRST: Duration = Duration::from_secs(1);
 pub const RETRY_MAX: Duration = Duration::from_secs(60);
 
+/// How often the built-in display is looked at when nothing changed (T-374): the system's
+/// display queries are not free and a window server that is busy should not be asked every second.
+/// A change of mode or of which monitors show this machine is looked at at once.
+pub const BUILTIN_TICK: Duration = Duration::from_secs(5);
+
 /// When the next try of a display that failed to come back is due, and how many failed.
 #[derive(Debug, Clone, Copy)]
 struct Retry {
@@ -110,6 +115,8 @@ struct Inner {
     retry: BTreeMap<String, Retry>,
     /// The built-in display as it was before its mode changed it (T-353).
     builtin: Option<SavedBuiltin>,
+    /// When the built-in display was last looked at, and with which mode and `away` set.
+    builtin_looked: Option<(Instant, BuiltinMode, BTreeSet<DisplayKey>)>,
     /// The last state the built-in display was set to, and the next try after a failure.
     builtin_set: Option<BuiltinState>,
     builtin_retry: Option<Retry>,
@@ -140,6 +147,8 @@ pub struct DisplayGuard {
     cursor: Option<Arc<dyn CursorMover>>,
     /// The helper that rescues the windows this agent may not move (T-370).
     helper: Option<Arc<dyn HiddenSink>>,
+    /// How often the built-in display is looked at with nothing changed ([`BUILTIN_TICK`]).
+    builtin_tick: Duration,
 }
 
 /// The helper's rescue of this system (T-370): on Windows, the input helper's hidden-screens
@@ -170,7 +179,15 @@ impl DisplayGuard {
             rescue: None,
             cursor: None,
             helper: None,
+            builtin_tick: BUILTIN_TICK,
         }
+    }
+
+    /// Another slow tick for the built-in display (tests that run on a paused clock).
+    #[must_use]
+    pub fn with_builtin_tick(mut self, tick: Duration) -> Self {
+        self.builtin_tick = tick;
+        self
     }
 
     /// With the window rescue of this system, if it has one.
@@ -562,13 +579,27 @@ impl DisplayGuard {
         {
             return;
         }
+        // After a failure the system is not even asked until the wait is over.
+        if inner.builtin_retry.is_some_and(|r| now < r.at) {
+            return;
+        }
+        let held = self.hold_active();
+        let seen = (mode, inner.away.clone());
+        if let Some((at, m, a)) = &inner.builtin_looked
+            && (*m, a) == (seen.0, &seen.1)
+            && inner.builtin_retry.is_none()
+            && !held
+            && now.saturating_duration_since(*at) < self.builtin_tick
+        {
+            return;
+        }
+        inner.builtin_looked = Some((now, seen.0, seen.1));
         let Ok(online) = self.power.online() else {
             return;
         };
         let Some(builtin) = online.iter().find(|d| d.builtin).copied() else {
             return;
         };
-        let held = self.hold_active();
         let want = if held {
             // The manual escape (T-374): on, whatever the mode says.
             Some(match current_state(&builtin) {
@@ -1351,7 +1382,7 @@ mod tests {
         // Both external displays unplugged: the panel comes back, never no screen at all.
         fake.unplug(3, true);
         fake.unplug(HDMI, true);
-        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t + BUILTIN_TICK);
         assert!(fake.is_on(PANEL));
         assert_eq!(fake.active().unwrap().len(), 1);
     }
@@ -1365,7 +1396,7 @@ mod tests {
         assert!(fake.is_on(PANEL));
         // The main display leaves: it mirrors the other one.
         fake.unplug(3, true);
-        g.reconcile_builtin(BuiltinMode::Mirror, Instant::now());
+        g.reconcile_builtin(BuiltinMode::Mirror, Instant::now() + BUILTIN_TICK);
         assert_eq!(fake.mirror_of(PANEL), Some(HDMI));
     }
 
@@ -1608,5 +1639,44 @@ mod tests {
         assert!(builtin_on(&fake, dir.path(), SystemTime::now()).is_err());
         let none = FakeDisplayPower::new([]);
         assert!(builtin_on(&none, dir.path(), SystemTime::now()).is_err());
+    }
+
+    /// T-374: with nothing changed the system is not asked every second.
+    #[test]
+    fn the_panel_is_looked_at_only_on_a_change_or_the_slow_tick() {
+        let fake = macbook();
+        let g = DisplayGuard::new(fake.clone(), None);
+        let t = Instant::now();
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        let asked = fake.online_calls();
+        for s in 1..5 {
+            g.reconcile_builtin(BuiltinMode::ExternalOnly, t + Duration::from_secs(s));
+        }
+        assert_eq!(fake.online_calls(), asked, "quiet within the tick");
+        // A new mode is looked at at once.
+        g.reconcile_builtin(
+            BuiltinMode::Mirror,
+            t + Duration::from_secs(5) - Duration::from_millis(1),
+        );
+        assert!(fake.online_calls() > asked);
+        let asked = fake.online_calls();
+        g.reconcile_builtin(BuiltinMode::Mirror, t + Duration::from_secs(20));
+        assert!(fake.online_calls() > asked, "the safety tick");
+    }
+
+    /// T-374: after failures the panel is tried less and less often, never every second.
+    #[test]
+    fn a_failing_panel_backs_off_hard() {
+        let fake = macbook();
+        let g = DisplayGuard::new(fake.clone(), None);
+        let t = Instant::now();
+        fake.set_failing(true);
+        let mut s = 0;
+        while s < 60 {
+            g.reconcile_builtin(BuiltinMode::ExternalOnly, t + Duration::from_secs(s));
+            s += 1;
+        }
+        // Tries at 0, 1, 3, 7, 15, 31 and 63 s at the most: seven, not sixty.
+        assert!(fake.online_calls() <= 8, "{}", fake.online_calls());
     }
 }

@@ -180,6 +180,11 @@ const monitorsShot = (name: string, extra: Partial<ShotSpec> = {}): ShotSpec => 
   min: SCREEN_GATE,
   ...extra,
 });
+/**
+ * The scene editor has one row more than the mockup, "Built-in display of <Mac>" (T-374), which
+ * moves what is below it: the whole screen still has to match, the worst tile is relaxed.
+ */
+export const SCENE_GATE = { similarity: 0.98, worstTile: 0.4 };
 /** The editor fills in the same as the mockup: "Game", the ⌃⌥4 shortcut and what the 34" shows. */
 const sceneShot = (name: string, pick: string, state?: string): ShotSpec => ({
   name,
@@ -193,7 +198,7 @@ const sceneShot = (name: string, pick: string, state?: string): ShotSpec => ({
   fills: [{ selector: 'input:not([type="hidden"])', text: "Game" }],
   clicks: [`[role="radio"]:has-text("${pick}")`, "button.kbd"],
   keys: ["Control+Alt+Digit4"],
-  min: SCREEN_GATE,
+  min: SCENE_GATE,
 });
 /** The mockup's "Simulate…" buttons (mockup only); in "rollback" they move down with the error text. */
 const SIMULATE: Ignore = { mockupSelector: "section.card:nth-of-type(1) > div:last-of-type", reason: "Simulate…: buttons exist only in the mockup" };

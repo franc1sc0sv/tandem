@@ -17,16 +17,20 @@
 //! the agent could not even see the built-in display it had turned off.
 
 use std::ffi::{CStr, c_void};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use objc2_core_graphics::{
     CGBeginDisplayConfiguration, CGCancelDisplayConfiguration, CGCompleteDisplayConfiguration,
-    CGConfigureDisplayMirrorOfDisplay, CGConfigureOption, CGDirectDisplayID, CGDisplayConfigRef,
-    CGDisplayIsActive, CGDisplayIsBuiltin, CGDisplayIsMain, CGDisplayMirrorsDisplay,
-    CGDisplayModelNumber, CGDisplaySerialNumber, CGDisplayVendorNumber, CGError,
-    CGGetOnlineDisplayList,
+    CGConfigureDisplayMirrorOfDisplay, CGConfigureOption, CGDirectDisplayID,
+    CGDisplayChangeSummaryFlags, CGDisplayConfigRef, CGDisplayIsActive, CGDisplayIsBuiltin,
+    CGDisplayIsMain, CGDisplayMirrorsDisplay, CGDisplayModelNumber,
+    CGDisplayRegisterReconfigurationCallback, CGDisplaySerialNumber, CGDisplayVendorNumber,
+    CGError, CGGetOnlineDisplayList,
 };
 
+use crate::display_thread::ReconfigWatch;
 use crate::displays::{
     BuiltinState, DisplayControl, DisplayPower, DisplayPowerError, PowerDisplay, SystemDisplay,
     mac_display_key, with_disabled,
@@ -94,6 +98,80 @@ fn all_display_ids() -> Option<Vec<CGDirectDisplayID>> {
     // more than it is told.
     let err = unsafe { list(MAX_DISPLAYS as u32, ids.as_mut_ptr(), &mut count) };
     (err == CGError::Success.0).then(|| ids[..(count as usize).min(MAX_DISPLAYS)].to_vec())
+}
+
+/// How long after the last reconfiguration event of the system a change still waits.
+const QUIET: Duration = Duration::from_millis(750);
+/// A "reconfiguring" state older than this is taken as lost (an end event never came).
+const STUCK: Duration = Duration::from_secs(10);
+
+/// What `CGDisplayRegisterReconfigurationCallback` tells: whether the system is in the middle of
+/// a reconfiguration and when the last event was.
+#[derive(Debug)]
+struct WatchState {
+    start: Instant,
+    reconfiguring: AtomicBool,
+    last_ms: AtomicU64,
+}
+
+fn watch_state() -> &'static WatchState {
+    static STATE: OnceLock<WatchState> = OnceLock::new();
+    STATE.get_or_init(|| WatchState {
+        start: Instant::now(),
+        reconfiguring: AtomicBool::new(false),
+        last_ms: AtomicU64::new(0),
+    })
+}
+
+/// Called by CoreGraphics before (with `BeginConfigurationFlag`) and after every reconfiguration,
+/// Tandem's own included.
+unsafe extern "C-unwind" fn on_reconfiguration(
+    _display: CGDirectDisplayID,
+    flags: CGDisplayChangeSummaryFlags,
+    _user: *mut c_void,
+) {
+    let s = watch_state();
+    s.last_ms
+        .store(s.start.elapsed().as_millis() as u64, Ordering::SeqCst);
+    s.reconfiguring.store(
+        flags.contains(CGDisplayChangeSummaryFlags::BeginConfigurationFlag),
+        Ordering::SeqCst,
+    );
+}
+
+#[derive(Debug)]
+struct MacReconfigWatch;
+
+impl ReconfigWatch for MacReconfigWatch {
+    fn busy(&self) -> bool {
+        let s = watch_state();
+        let since = s
+            .start
+            .elapsed()
+            .saturating_sub(Duration::from_millis(s.last_ms.load(Ordering::SeqCst)));
+        if since < QUIET {
+            return true;
+        }
+        s.reconfiguring.load(Ordering::SeqCst) && since < STUCK
+    }
+}
+
+/// The watch of the system's display reconfigurations, registered once. If the callback never
+/// arrives (a process without a main run loop) it is never busy: the other guards still hold.
+pub fn reconfig_watch() -> Arc<dyn ReconfigWatch> {
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+    REGISTERED.get_or_init(|| {
+        let _ = watch_state();
+        // SAFETY: the callback has the signature CoreGraphics expects, never unwinds into it and
+        // lives for the whole process; the user pointer is null and unused.
+        let err = unsafe {
+            CGDisplayRegisterReconfigurationCallback(Some(on_reconfiguration), std::ptr::null_mut())
+        };
+        if err != CGError::Success {
+            tracing::warn!("could not watch the display reconfigurations: {}", err.0);
+        }
+    });
+    Arc::new(MacReconfigWatch)
 }
 
 fn failed(what: &str, err: CGError) -> DisplayPowerError {

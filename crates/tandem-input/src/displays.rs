@@ -166,7 +166,13 @@ pub fn system_edids() -> Option<fn() -> Vec<Vec<u8>>> {
 pub fn system_display_power() -> std::sync::Arc<dyn DisplayPower> {
     #[cfg(target_os = "macos")]
     {
-        std::sync::Arc::new(crate::macos::display_power::MacDisplayPower::new())
+        // Every call on one thread, with a timeout and never during macOS's own reconfiguration
+        // (T-374): a Mac froze with the window server and the agent stuck on the same lock.
+        std::sync::Arc::new(crate::display_thread::ThreadedDisplayPower::new(
+            std::sync::Arc::new(crate::macos::display_power::MacDisplayPower::new()),
+            crate::display_thread::CALL_TIMEOUT,
+            Some(crate::macos::display_power::reconfig_watch()),
+        ))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -198,6 +204,7 @@ struct FakeDisplays {
     /// How many of the next changes fail before they work again.
     fail_next: u32,
     lid_closed: bool,
+    online_calls: u32,
 }
 
 impl FakeDisplayPower {
@@ -215,6 +222,7 @@ impl FakeDisplayPower {
                 builtin_calls: Vec::new(),
                 fail_next: 0,
                 lid_closed: false,
+                online_calls: 0,
             }),
         }
     }
@@ -284,6 +292,11 @@ impl FakeDisplayPower {
         }
     }
 
+    /// How many times the system was asked for its display list.
+    pub fn online_calls(&self) -> u32 {
+        self.lock().online_calls
+    }
+
     /// The lid is closed (`true`) or open.
     pub fn set_lid_closed(&self, closed: bool) {
         self.lock().lid_closed = closed;
@@ -341,7 +354,8 @@ impl DisplayPower for FakeDisplayPower {
     }
 
     fn online(&self) -> Result<Vec<SystemDisplay>, DisplayPowerError> {
-        let s = self.lock();
+        let mut s = self.lock();
+        s.online_calls += 1;
         let main = s
             .all
             .iter()

@@ -7,6 +7,7 @@
 //! - [`session`]: input session over the link (server and client).
 //! - [`windows`]: capture and injection on Windows (portable logic; system calls, `cfg(windows)`).
 
+pub mod display_thread;
 pub mod displays;
 pub mod event;
 pub mod geometry;
