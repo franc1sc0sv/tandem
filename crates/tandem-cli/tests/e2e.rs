@@ -168,6 +168,7 @@ impl McpClient {
         let ctx = Context {
             cwd: Some(cwd.to_owned()),
             session: "claude-e2e".into(),
+            log_dir: None,
         };
         tokio::spawn(async move {
             let mut api = Api::new(client, ctx);
@@ -499,8 +500,12 @@ async fn large_output_is_read_in_pages_without_losing_or_repeating_bytes() {
                 o["from"]["stderr"].as_u64().unwrap() + se.len() as u64
             );
             // Without duplicating: the large reply goes only in `content`, compact.
-            assert!(raw.get("structuredContent").is_none());
-            assert!(!raw["content"][0]["text"].as_str().unwrap().contains("\n  "));
+            // A small last page does carry `structuredContent`, so only check the large ones.
+            let text = raw["content"][0]["text"].as_str().unwrap();
+            if text.len() > tandem_cli::mcp::STRUCTURED_MAX {
+                assert!(raw.get("structuredContent").is_none());
+            }
+            assert!(!text.contains("\n  "));
             got_out.push_str(so);
             got_err.push_str(se);
             from_o = o["next"]["stdout"].clone();

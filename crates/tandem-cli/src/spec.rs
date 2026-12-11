@@ -265,6 +265,43 @@ pub const TOOLS: &[Tool] = &[
         ],
     },
     Tool {
+        name: "logs",
+        desc: "Reads this machine's audit journal (one JSON record per state change, kept apart from the text log) by time range and event type, or with `bundle` writes a compressed file with the journal and the text log for the window, for diagnosis. Times are UTC: `2026-12-10T14:30:00Z`, `2026-12-10`, or how long ago (`30m`, `2h`, `1d`).",
+        params: &[
+            p(
+                "since",
+                Ty::Str,
+                false,
+                "Start of the window (default: the last hour)",
+            ),
+            p("until", Ty::Str, false, "End of the window (default: now)"),
+            p(
+                "event",
+                Ty::Str,
+                false,
+                "Comma-separated event types; `focus` also matches `focus.changed`",
+            ),
+            p(
+                "tail",
+                Ty::Int,
+                false,
+                "Only the last N records (default 200; 0 = all)",
+            ),
+            p(
+                "bundle",
+                Ty::Bool,
+                false,
+                "Write a bundle file instead of printing records",
+            ),
+            p(
+                "out",
+                Ty::Str,
+                false,
+                "Where `bundle` writes (default: tandem-logs-<time>.gz in the current folder)",
+            ),
+        ],
+    },
+    Tool {
         name: "kill",
         desc: "Kills a process and its whole tree.",
         params: &[TUNNEL, PROCESS],
@@ -381,6 +418,7 @@ mod tests {
             "resize",
             "output",
             "kill",
+            "logs",
             "files_put",
             "files_get",
             "port_forward",

@@ -70,8 +70,9 @@ up to date (`tandem_ui::launch_agent`):
   `ThrottleInterval` of 30 s, only in the graphical session (`LimitLoadToSessionType = Aqua`). To
   stop it for good, take it out of launchd (`launchctl bootout`, as in "Uninstall"): killing the
   process only restarts it;
-- `tandemd`'s output before opening its log goes to `~/Library/Logs/Tandem/tandemd.log`; its own
-  log, to `~/Library/Application Support/Tandem/logs/`.
+- `tandemd`'s output before opening its log goes to `~/Library/Logs/Tandem/tandemd.log` (nearly
+  empty since T-376: the agent moves what is there into its own log directory at start); its own
+  log and the audit journal, to `~/Library/Application Support/Tandem/logs/` (`docs/dev/logs.md`).
 
 How it ended up can be seen on the permissions guide's first screen (the **Permissions** button of the
 window). By hand:

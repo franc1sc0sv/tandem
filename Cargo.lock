@@ -4264,6 +4264,7 @@ dependencies = [
  "proptest",
  "serde_json",
  "tandem-core",
+ "tandem-journal",
  "tandem-link",
  "tandem-proto",
  "tandem-tunnel",
@@ -4387,7 +4388,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-journal"
-version = "1.0.2-rc.2"
+version = "1.0.2-rc.5"
 dependencies = [
  "flate2",
  "getrandom 0.4.3",

@@ -75,6 +75,7 @@ async fn run(parsed: Parsed) -> anyhow::Result<ExitCode> {
     let ctx = Context {
         cwd: std::env::current_dir().ok(),
         session,
+        log_dir: Some(paths.log_dir()),
     };
     let mut api = Api::new(client, ctx);
     match parsed.command {
