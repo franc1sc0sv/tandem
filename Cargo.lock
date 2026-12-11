@@ -4385,6 +4385,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tandem-journal"
+version = "1.0.2-rc.2"
+dependencies = [
+ "flate2",
+ "getrandom 0.4.3",
+ "proptest",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "tandem-link"
 version = "1.0.2-rc.2"
 dependencies = [

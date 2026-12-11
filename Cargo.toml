@@ -21,6 +21,8 @@ blake3 = { version = "1.8", default-features = false, features = ["std", "pure"]
 bytes = "1"
 # Standard app directories (data, configuration) on each system.
 dirs = "7.0.0"
+# Gzip for the closed audit-journal and text-log files (T-376); the pure-Rust backend, no C.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 ed25519-dalek = { version = "3.0.0", features = ["pkcs8", "alloc"] }
 getrandom = "0.4.3"
 keycode = "1.0.0"
