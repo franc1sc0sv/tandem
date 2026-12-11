@@ -42,6 +42,9 @@ struct Inner<C> {
     /// undone is retried next time.
     frozen: bool,
     hidden: bool,
+    /// Hides that failed with an error but may have applied: the only ones that can be unpaired
+    /// (the system's counter belongs to this process, so nothing else of ours leaks).
+    suspect: u32,
 }
 
 /// State of the grab, shared between the capture's owner and the tap thread.
@@ -59,6 +62,7 @@ impl<C: CursorBackend> Grab<C> {
                 backend,
                 frozen: false,
                 hidden: false,
+                suspect: 0,
             }),
         }
     }
@@ -89,6 +93,7 @@ impl<C: CursorBackend> Grab<C> {
             }
             if !inner.hidden {
                 if let Err(e) = inner.backend.set_hidden(true) {
+                    inner.suspect += 1;
                     // The most important thing is not to leave the mouse dead.
                     if inner.backend.set_frozen(false).is_ok() {
                         inner.frozen = false;
@@ -110,6 +115,7 @@ impl<C: CursorBackend> Grab<C> {
         // keyboard back.
         self.grabbed.store(false, Ordering::Release);
         let mut result = Ok(());
+        let was_hidden = inner.hidden;
         if inner.hidden {
             match inner.backend.set_hidden(false) {
                 Ok(()) => inner.hidden = false,
@@ -122,13 +128,16 @@ impl<C: CursorBackend> Grab<C> {
                 Err(e) => result = result.and(Err(e)),
             }
         }
-        restore_visibility(inner);
+        // Only if we had hidden it: a cursor another app hides on purpose is not ours to show.
+        if (was_hidden || inner.suspect > 0) && !inner.hidden {
+            restore_visibility(inner);
+        }
         result
     }
 
     /// Periodic check by the tap thread (T-375). With local input, what a failed release left
-    /// behind is retried and, if the cursor is still not drawn, the unpaired hides are
-    /// undone. Returns `true` if it had to repair something.
+    /// behind is retried and the mouse is associated again. Returns `true` if it had to retry a
+    /// release.
     pub fn tick(&self) -> bool {
         let mut inner = self.lock();
         // Checked under the lock: `set(true)` also takes it, so a grab cannot start halfway.
@@ -136,7 +145,7 @@ impl<C: CursorBackend> Grab<C> {
             return false;
         }
         // `set(false)` could have failed halfway: the state it could not undo is retried.
-        let pending = inner.hidden || inner.frozen;
+        let pending = inner.hidden || inner.frozen || inner.suspect > 0;
         if pending {
             let _ = self.give_back(&mut inner);
         }
@@ -144,8 +153,9 @@ impl<C: CursorBackend> Grab<C> {
         // A mouse that stays dissociated freezes the Mac's cursor (T-375).
         let _ = inner.backend.set_frozen(false);
         inner.frozen = false;
-        let shown = restore_visibility(&mut inner);
-        pending || shown
+        // No sweep of extra shows here: it would fight an app that hides the cursor on purpose
+        // (video, games, hide-while-typing) every tick.
+        pending
     }
 
     /// At the start of the agent: the Mac must begin with its mouse associated and the cursor
@@ -154,7 +164,6 @@ impl<C: CursorBackend> Grab<C> {
         let mut inner = self.lock();
         let _ = inner.backend.set_frozen(false);
         inner.frozen = false;
-        restore_visibility(&mut inner);
     }
 
     /// Gives input back regardless of errors (on destroying the capture, or
@@ -191,17 +200,23 @@ impl<C: CursorBackend> Grab<C> {
 /// catches hides nobody paired: the Mac must never be left with an invisible cursor.
 fn restore_visibility<C: CursorBackend>(inner: &mut Inner<C>) -> bool {
     let mut shown = false;
-    for _ in 0..MAX_EXTRA_SHOWS {
+    // At most the hides that may have been left unpaired, never more: an app that hides the
+    // cursor on purpose is not ours to show, and our count must not go below zero.
+    while inner.suspect > 0 && inner.suspect <= MAX_EXTRA_SHOWS {
         if inner.backend.cursor_visible() {
             break;
         }
         if inner.backend.set_hidden(false).is_err() {
             break;
         }
+        inner.suspect -= 1;
         shown = true;
     }
+    if inner.backend.cursor_visible() || inner.suspect > MAX_EXTRA_SHOWS {
+        inner.suspect = 0;
+    }
     if shown {
-        tracing::warn!("the cursor was hidden with no grab; shown again");
+        tracing::warn!("a hide that failed with an error had applied; shown again");
     }
     shown
 }
@@ -233,6 +248,10 @@ pub(crate) mod fake {
         pub leaked_hides: i32,
         /// Simulates a system that cannot tell visibility (`CGCursorIsVisible` always true).
         pub blind: bool,
+        /// Another app hides the cursor on purpose: our shows do not change it.
+        pub foreign_hide: bool,
+        /// A failed hide that did apply (the error came after the counter moved).
+        pub hide_applies_on_error: bool,
     }
 
     #[derive(Debug, Clone, Default)]
@@ -262,6 +281,9 @@ pub(crate) mod fake {
             let mut s = self.state();
             s.calls.push(Call::Hidden(hidden));
             if s.fail_hidden {
+                if hidden && s.hide_applies_on_error {
+                    s.hide_count += 1;
+                }
                 return Err(CaptureError::Cursor {
                     op: "CGDisplayHideCursor",
                     code: 1001,
@@ -272,14 +294,15 @@ pub(crate) mod fake {
             } else if s.leaked_hides > 0 && s.hide_count == 0 {
                 s.leaked_hides -= 1;
             } else {
-                s.hide_count = (s.hide_count - 1).max(0);
+                // The counter can go negative: then the next hide would not hide.
+                s.hide_count -= 1;
             }
             Ok(())
         }
 
         fn cursor_visible(&self) -> bool {
             let s = self.state();
-            s.blind || (s.hide_count == 0 && s.leaked_hides == 0)
+            s.blind || (!s.foreign_hide && s.hide_count <= 0 && s.leaked_hides == 0)
         }
 
         fn warp(&mut self, pos: Point) -> Result<(), CaptureError> {
@@ -414,15 +437,21 @@ mod tests {
         assert!(c.state().frozen);
     }
 
-    /// T-375: hides nobody paired are undone when input is given back.
+    /// T-375: a hide that failed but applied is undone, and only that one.
     #[test]
-    fn giving_back_input_shows_a_cursor_left_hidden_by_unpaired_hides() {
+    fn a_hide_that_failed_but_applied_is_undone() {
         let (g, c) = grab();
-        c.state().leaked_hides = 3;
-        g.set(true).unwrap();
-        g.set(false).unwrap();
+        {
+            let mut s = c.state();
+            s.fail_hidden = true;
+            s.hide_applies_on_error = true;
+        }
+        assert!(g.set(true).is_err());
+        assert_eq!(c.state().hide_count, 1, "the failed hide did apply");
+        c.state().fail_hidden = false;
+        g.tick();
         let s = c.state();
-        assert_eq!((s.hide_count, s.leaked_hides), (0, 0));
+        assert_eq!(s.hide_count, 0);
     }
 
     /// T-375: a failed show leaves `hidden` set; the periodic tick retries it.
@@ -440,18 +469,35 @@ mod tests {
         assert!(!s.frozen);
     }
 
-    /// T-375: the Mac owns input and the cursor is hidden from outside: the tick shows it.
+    /// T-375: an app that hides the cursor on purpose (video, game) is left alone: the tick
+    /// issues no shows, does not warn and never pushes our count below zero.
     #[test]
-    fn the_tick_shows_a_cursor_hidden_while_the_mac_owns_input() {
+    fn the_tick_leaves_a_persistent_foreign_hide_alone() {
         let (g, c) = grab();
-        c.state().leaked_hides = 2;
-        assert!(g.tick());
-        assert_eq!(c.state().leaked_hides, 0);
-        // With nothing wrong it does nothing.
-        c.state().calls.clear();
-        assert!(!g.tick());
-        // Only the idempotent re-association.
-        assert_eq!(c.state().calls, vec![Call::Frozen(false)]);
+        c.state().foreign_hide = true;
+        for _ in 0..50 {
+            assert!(!g.tick());
+        }
+        let s = c.state();
+        assert_eq!(s.hide_count, 0);
+        assert!(
+            s.calls
+                .iter()
+                .all(|call| matches!(call, Call::Frozen(false)))
+        );
+    }
+
+    /// T-375: a grab on top of a foreign hide balances out and never goes below zero.
+    #[test]
+    fn a_grab_over_a_foreign_hide_keeps_our_count_balanced() {
+        let (g, c) = grab();
+        c.state().foreign_hide = true;
+        for _ in 0..5 {
+            g.set(true).unwrap();
+            g.set(false).unwrap();
+            g.tick();
+        }
+        assert!(c.state().hide_count >= 0);
     }
 
     /// T-375: while the grab is on, the cursor is hidden on purpose: the tick leaves it.
@@ -492,12 +538,9 @@ mod tests {
         {
             let mut s = c.state();
             s.frozen = true;
-            s.leaked_hides = 1;
         }
         g.reset();
-        let s = c.state();
-        assert!(!s.frozen);
-        assert_eq!(s.leaked_hides, 0);
+        assert!(!c.state().frozen);
     }
 
     /// T-375, the 2026-12-11 incident: focus B -> A -> B with each session ending without a
