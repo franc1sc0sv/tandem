@@ -39,7 +39,10 @@ const BATCH: usize = 4096;
 
 /// Events written often and never worth a `fsync` of their own.
 pub fn is_periodic(event: &str) -> bool {
-    matches!(event, "latency.summary" | "link.clock" | "journal_gap")
+    matches!(
+        event,
+        "latency.summary" | "latency.slow" | "link.clock" | "journal_gap"
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +100,15 @@ struct Shared {
     lost_total: AtomicU64,
     written: AtomicU64,
     maintaining: AtomicBool,
+}
+
+impl std::fmt::Debug for Journal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Journal")
+            .field("dir", &self.dir)
+            .field("boot", &self.shared.boot)
+            .finish_non_exhaustive()
+    }
 }
 
 pub struct Journal {
@@ -638,11 +650,10 @@ mod tests {
         ));
         wait.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(dir.path().join(file_name(&clock::date(tomorrow))).exists());
-        assert!(
-            dir.path()
-                .join(file_name(&clock::date(clock::now_ms())))
-                .exists()
-        );
+        // Today's file is closed now: retention may already have compressed it.
+        let today = dir.path().join(file_name(&clock::date(clock::now_ms())));
+        let gz = today.with_extension("jsonl.gz");
+        assert!(today.exists() || gz.exists());
     }
 
     #[test]

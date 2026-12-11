@@ -13,6 +13,7 @@ pub mod bundle;
 pub mod clock;
 pub mod query;
 pub mod retention;
+pub mod rollup;
 mod writer;
 
 use std::sync::{Arc, OnceLock};

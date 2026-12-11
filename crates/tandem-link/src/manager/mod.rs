@@ -410,6 +410,13 @@ impl<H: Clone + Send + Sync + 'static> LinkManager<H> {
                         to = ?e.to,
                         "active link changed"
                     );
+                    tandem_journal::record(
+                        "link.active",
+                        tandem_journal::json!({
+                            "from": e.from.map(|k| k.to_string()),
+                            "to": e.to.map(|k| k.to_string()),
+                        }),
+                    );
                     // If nobody listens to the events, the manager carries on the same.
                     let _ = event_tx.send(e);
                 }
@@ -548,7 +555,20 @@ async fn run_link<P: Prober>(
             Ok((up, late)) => {
                 if !was_up {
                     tracing::info!(link = %link.kind, addr = %link.addr, "healthy link");
+                    tandem_journal::record(
+                        "link.up",
+                        tandem_journal::json!({
+                            "link": link.kind.to_string(), "addr": link.addr.to_string(),
+                            "rtt_us": up.1.as_micros() as u64,
+                        }),
+                    );
                 } else if late {
+                    tandem_journal::record(
+                        "link.recovered",
+                        tandem_journal::json!({
+                            "link": link.kind.to_string(), "rtt_ms": up.1.as_millis() as u64,
+                        }),
+                    );
                     tracing::info!(
                         link = %link.kind,
                         rtt_ms = up.1.as_millis(),
@@ -559,6 +579,13 @@ async fn run_link<P: Prober>(
             }
             Err(failure) => {
                 if was_up {
+                    tandem_journal::record(
+                        "link.dead",
+                        tandem_journal::json!({
+                            "link": link.kind.to_string(), "addr": link.addr.to_string(),
+                            "failure": failure.to_string(),
+                        }),
+                    );
                     tracing::warn!(link = %link.kind, addr = %link.addr, "link dead: {failure}");
                 } else {
                     tracing::debug!(link = %link.kind, addr = %link.addr, "link dead: {failure}");
@@ -612,6 +639,13 @@ async fn probe_once<P: Prober>(
                     if took > config.ping_timeout + LOCAL_STALL {
                         // The timer fired late: this agent was frozen, not the link. The
                         // Pong may be waiting to be read; the window is not a miss.
+                        tandem_journal::record(
+                            "stall.local_ping",
+                            tandem_journal::json!({
+                                "link": link.kind.to_string(),
+                                "stalled_ms": took.saturating_sub(config.ping_timeout).as_millis() as u64,
+                            }),
+                        );
                         tracing::warn!(
                             link = %link.kind,
                             stalled_ms = took.saturating_sub(config.ping_timeout).as_millis(),
@@ -639,6 +673,14 @@ async fn probe_once<P: Prober>(
                     };
                     if !suspect_told && waited >= suspect_after {
                         suspect_told = true;
+                        tandem_journal::record(
+                            "link.suspect",
+                            tandem_journal::json!({
+                                "link": link.kind.to_string(),
+                                "waited_ms": waited.as_millis() as u64,
+                                "active": active,
+                            }),
+                        );
                         tracing::info!(
                             link = %link.kind,
                             waited_ms = waited.as_millis(),

@@ -226,6 +226,7 @@ fn run(
     let log = logging::init(&paths.log_dir()).context("could not initialize the log")?;
     logging::log_panics();
     tracing::info!(version = env!("CARGO_PKG_VERSION"), log = %log.display(), "tandemd starting");
+    logging::migrate_launchd_log(&paths.log_dir());
 
     // Before the configuration, the IPC and the link: a second agent on this directory must
     // not touch anything of the first (T-343). Held until the process ends.
@@ -241,6 +242,16 @@ fn run(
         cfg.desk.screens.len(),
         if generated { " (generated now)" } else { "" }
     );
+    // The audit journal (T-376), once this process owns the data directory.
+    logging::set_retention(&cfg.logs);
+    if let Err(e) = logging::init_journal(
+        &paths.log_dir(),
+        &cfg.machine.to_string(),
+        &cfg.os.to_string(),
+        &cfg.logs,
+    ) {
+        tracing::error!("no audit journal: {e}");
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

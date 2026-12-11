@@ -39,6 +39,7 @@
 //! - [`test_ports`]: loopback ports for tests with real agents.
 
 pub mod agent;
+pub mod audit;
 pub mod autoconfig;
 pub mod capabilities;
 pub mod cli;
@@ -56,6 +57,7 @@ pub mod instance;
 pub mod ipc;
 pub mod links_cmd;
 pub mod local_network;
+pub mod logfile;
 pub mod logging;
 pub mod migrate;
 pub mod modules;
