@@ -19,6 +19,13 @@ use crate::geometry::Rect;
 
 pub mod cursor;
 
+/// Whether a window of the executable `exe` (lower-case file name) is one of Tandem's internal
+/// ones, never rescued: the agent's invisible drag window and overlays, the helper's. The UI
+/// (`tandem-ui.exe`) is not: left on a hidden screen nobody could open Tandem (T-377).
+pub fn is_internal_tandem_exe(exe: &str) -> bool {
+    exe.starts_with("tandem") && !exe.starts_with("tandem-ui")
+}
+
 /// A top-level window as the system numbers it (the `HWND` on Windows).
 pub type WindowId = u64;
 
@@ -992,5 +999,14 @@ mod tests {
                 prop_assert!(!inside, "{now:?} centered on the hidden screen");
             }
         }
+    }
+
+    #[test]
+    fn the_ui_window_is_rescued_but_the_agent_and_helper_windows_are_not() {
+        assert!(!is_internal_tandem_exe("tandem-ui.exe"));
+        assert!(is_internal_tandem_exe("tandemd.exe"));
+        assert!(is_internal_tandem_exe("tandemw.exe"));
+        assert!(is_internal_tandem_exe("tandem.exe"));
+        assert!(!is_internal_tandem_exe("code.exe"));
     }
 }
