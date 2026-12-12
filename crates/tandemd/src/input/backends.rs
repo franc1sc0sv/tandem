@@ -408,21 +408,14 @@ impl InputBackends for PlatformInput {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use tandem_input::Rect;
     use tandem_input::displays::Display;
     use tandem_input::macos::capture::{
         MacCapture, Permission, Permissions, permissions, request_permissions as ask,
     };
-    use tandem_input::macos::emulate::{CgSink, MacEmulator, MacSink};
+    use tandem_input::macos::emulate::{CgSink, MacEmulator};
     use tandem_proto::InputPermission;
 
     use super::{CaptureSink, DynCapture, DynInjector, DynScanner};
-
-    /// The bounds of each active screen (`CGDisplayBounds`), in points.
-    pub fn screens() -> Result<Vec<Rect>, String> {
-        let mut sink = CgSink::new().map_err(|e| e.to_string())?;
-        sink.screens().map_err(|e| e.to_string())
-    }
 
     /// The screens with which one is the machine's own panel, for their ids (T-378).
     pub fn screen_list() -> Result<Vec<Display>, String> {
