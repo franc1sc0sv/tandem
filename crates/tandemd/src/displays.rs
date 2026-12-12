@@ -44,6 +44,15 @@ pub const RETRY_MAX: Duration = Duration::from_secs(60);
 /// A change of mode or of which monitors show this machine is looked at at once.
 pub const BUILTIN_TICK: Duration = Duration::from_secs(5);
 
+/// How long the same external screens must be seen, unbroken, before the panel goes off (T-379).
+/// Just after the panel comes on macOS reconfigures and a display that is already gone can still
+/// be listed for a moment; going off on that reading leaves the Mac with no screen at all.
+pub const OFF_SETTLE: Duration = Duration::from_secs(4);
+
+/// While the panel is off it is looked at this often: losing the externals must bring it back
+/// within a second, not at the slow tick.
+pub const OFF_WATCH: Duration = Duration::from_secs(1);
+
 /// When the next try of a display that failed to come back is due, and how many failed.
 #[derive(Debug, Clone, Copy)]
 struct Retry {
@@ -120,6 +129,11 @@ struct Inner {
     /// The last state the built-in display was set to, and the next try after a failure.
     builtin_set: Option<BuiltinState>,
     builtin_retry: Option<Retry>,
+    /// The ids of the external screens that count for the panel, and since when exactly that set
+    /// has been seen without a break. Empty readings and any change restart it (T-379).
+    externals_seen: Option<(BTreeSet<u32>, Instant)>,
+    /// The panel wants to go off but is waiting for the externals to settle: look again soon.
+    builtin_settling: bool,
     /// The EDID identity of every external display whose monitor does not show this machine (or
     /// whose input has been unknown for [`UNKNOWN_GRACE`]): nobody sees this machine on them, so
     /// the built-in display does not count them as a screen (T-374).
@@ -149,6 +163,7 @@ pub struct DisplayGuard {
     helper: Option<Arc<dyn HiddenSink>>,
     /// How often the built-in display is looked at with nothing changed ([`BUILTIN_TICK`]).
     builtin_tick: Duration,
+    off_settle: Duration,
 }
 
 /// The helper's rescue of this system (T-370): on Windows, the input helper's hidden-screens
@@ -180,7 +195,16 @@ impl DisplayGuard {
             cursor: None,
             helper: None,
             builtin_tick: BUILTIN_TICK,
+            off_settle: OFF_SETTLE,
         }
+    }
+
+    /// Another settle time before the panel goes off (tests on a paused clock, where `Instant`
+    /// does not move).
+    #[must_use]
+    pub fn with_off_settle(mut self, settle: Duration) -> Self {
+        self.off_settle = settle;
+        self
     }
 
     /// Another slow tick for the built-in display (tests that run on a paused clock).
@@ -585,11 +609,17 @@ impl DisplayGuard {
         }
         let held = self.hold_active();
         let seen = (mode, inner.away.clone());
+        // Off or about to be: watched closely, since losing the externals must turn it on.
+        let tick = if inner.builtin_settling || inner.builtin_set == Some(BuiltinState::Off) {
+            self.builtin_tick.min(OFF_WATCH)
+        } else {
+            self.builtin_tick
+        };
         if let Some((at, m, a)) = &inner.builtin_looked
             && (*m, a) == (seen.0, &seen.1)
             && inner.builtin_retry.is_none()
             && !held
-            && now.saturating_duration_since(*at) < self.builtin_tick
+            && now.saturating_duration_since(*at) < tick
         {
             return;
         }
@@ -600,6 +630,21 @@ impl DisplayGuard {
         let Some(builtin) = online.iter().find(|d| d.builtin).copied() else {
             return;
         };
+        // The same screens, unbroken: any change (or none at all) restarts the count.
+        let counted: BTreeSet<u32> = counting_externals(&online, &inner.away)
+            .iter()
+            .map(|d| d.id)
+            .collect();
+        inner.externals_seen = match inner.externals_seen.take() {
+            _ if counted.is_empty() => None,
+            Some((ids, since)) if ids == counted => Some((ids, since)),
+            _ => Some((counted, now)),
+        };
+        let settled = inner
+            .externals_seen
+            .as_ref()
+            .is_some_and(|(_, since)| now.saturating_duration_since(*since) >= self.off_settle);
+        inner.builtin_settling = false;
         let want = if held {
             // The manual escape (T-374): on, whatever the mode says.
             Some(match current_state(&builtin) {
@@ -613,6 +658,11 @@ impl DisplayGuard {
             inner.builtin_retry = None;
             return;
         };
+        // Off only on externals confirmed over time; until then the panel stays as it is.
+        if want == BuiltinState::Off && current_state(&builtin) != BuiltinState::Off && !settled {
+            inner.builtin_settling = true;
+            return;
+        }
         if current_state(&builtin) == want {
             inner.builtin_set = Some(want);
             inner.builtin_retry = None;
@@ -641,6 +691,8 @@ impl DisplayGuard {
                 }
                 inner.builtin_set = Some(want);
                 inner.builtin_retry = None;
+                // The system reconfigures after a change: what it lists now proves nothing.
+                inner.externals_seen = None;
                 let back = SystemDisplay {
                     enabled: want != BuiltinState::Off,
                     mirror_of: match want {
@@ -790,6 +842,19 @@ fn restored(saved: SavedBuiltin, now: &SystemDisplay) -> bool {
     now.enabled == saved.on && (!saved.on || now.mirror_of == saved.mirror_of)
 }
 
+/// The external displays that are a screen for the Mac's user: on, not mirrored and not showing
+/// the other machine (T-374).
+fn counting_externals<'a>(
+    online: &'a [SystemDisplay],
+    away: &BTreeSet<DisplayKey>,
+) -> Vec<&'a SystemDisplay> {
+    online
+        .iter()
+        .filter(|d| !d.builtin && d.enabled && d.mirror_of.is_none())
+        .filter(|d| !d.key.is_some_and(|k| away.contains(&k)))
+        .collect()
+}
+
 /// What the built-in display should be, or `None` to leave it as it is. Without an active external
 /// display it is always on: the user is never left without a screen.
 fn builtin_target(
@@ -799,11 +864,7 @@ fn builtin_target(
     away: &BTreeSet<DisplayKey>,
 ) -> Option<BuiltinState> {
     // An external display that shows nothing of this machine is not a screen (T-374).
-    let externals: Vec<&SystemDisplay> = online
-        .iter()
-        .filter(|d| !d.builtin && d.enabled && d.mirror_of.is_none())
-        .filter(|d| !d.key.is_some_and(|k| away.contains(&k)))
-        .collect();
+    let externals = counting_externals(online, away);
     let Some(first) = externals.first() else {
         // A mirror of a display nobody sees would be black as well: on its own.
         return Some(BuiltinState::Own);
@@ -1391,6 +1452,14 @@ mod tests {
         }
     }
 
+    /// The panel goes off only after the externals were seen for [`OFF_SETTLE`] (T-379): look
+    /// now and again once settled; returns that later instant.
+    fn settle(g: &DisplayGuard, mode: BuiltinMode, t: Instant) -> Instant {
+        g.reconcile_builtin(mode, t);
+        g.reconcile_builtin(mode, t + OFF_SETTLE);
+        t + OFF_SETTLE
+    }
+
     /// The Mac with its panel, the G5 (main) and the 34".
     fn macbook() -> Arc<FakeDisplayPower> {
         Arc::new(
@@ -1422,13 +1491,15 @@ mod tests {
         let g = DisplayGuard::new(fake.clone(), None);
         let t = Instant::now();
         g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        assert!(fake.is_on(PANEL), "not before the externals settle");
+        let t = settle(&g, BuiltinMode::ExternalOnly, t);
         assert!(!fake.is_on(PANEL));
         g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
         assert_eq!(fake.builtin_calls(), [(PANEL, BuiltinState::Off)], "once");
         // Both external displays unplugged: the panel comes back, never no screen at all.
         fake.unplug(3, true);
         fake.unplug(HDMI, true);
-        g.reconcile_builtin(BuiltinMode::ExternalOnly, t + BUILTIN_TICK);
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t + OFF_WATCH);
         assert!(fake.is_on(PANEL));
         assert_eq!(fake.active().unwrap().len(), 1);
     }
@@ -1477,7 +1548,7 @@ mod tests {
         let file = dir.path().join("displays-off.json");
         let fake = macbook();
         let g = DisplayGuard::new(fake.clone(), Some(file.clone()));
-        g.reconcile_builtin(BuiltinMode::ExternalOnly, Instant::now());
+        settle(&g, BuiltinMode::ExternalOnly, Instant::now());
         assert!(dir.path().join("builtin-display.json").exists());
         g.shut_down();
         assert!(fake.is_on(PANEL));
@@ -1503,7 +1574,9 @@ mod tests {
         let fake = macbook();
         let g = DisplayGuard::new(fake.clone(), None);
         let t = Instant::now();
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
         fake.fail_next(1);
+        let t = t + OFF_SETTLE;
         g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
         assert!(fake.is_on(PANEL));
         g.reconcile_builtin(BuiltinMode::ExternalOnly, t + Duration::from_millis(500));
@@ -1567,7 +1640,7 @@ mod tests {
         let file = dir.path().join("displays-off.json");
         let fake = macbook();
         let g = DisplayGuard::new(fake.clone(), Some(file.clone()));
-        g.reconcile_builtin(BuiltinMode::ExternalOnly, Instant::now());
+        settle(&g, BuiltinMode::ExternalOnly, Instant::now());
         fake.fail_next(1);
         g.shut_down();
         assert!(!fake.is_on(PANEL));
@@ -1609,16 +1682,16 @@ mod tests {
         let keys = both_monitors();
         let here = inputs(Some(ME), Some(ME));
         g.reconcile(ME, &here, &keys, t);
-        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        let t = settle(&g, BuiltinMode::ExternalOnly, t);
         assert!(!fake.is_on(PANEL), "externals show the Mac: panel off");
         let away = inputs(Some(ME.other()), Some(ME.other()));
         g.reconcile(ME, &away, &keys, t);
         g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
         assert!(fake.is_on(PANEL), "nothing of the Mac to see: panel on");
-        // One monitor shows the Mac again: the panel goes off again.
+        // One monitor shows the Mac again: the panel goes off again, once that has settled.
         let one = inputs(Some(ME.other()), Some(ME));
         g.reconcile(ME, &one, &keys, t);
-        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        settle(&g, BuiltinMode::ExternalOnly, t);
         assert!(!fake.is_on(PANEL));
     }
 
@@ -1630,7 +1703,7 @@ mod tests {
         let t = Instant::now();
         let keys = both_monitors();
         g.reconcile(ME, &inputs(Some(ME), Some(ME)), &keys, t);
-        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        let t = settle(&g, BuiltinMode::ExternalOnly, t);
         assert!(!fake.is_on(PANEL));
         let unknown = inputs(None, None);
         let soon = t + Duration::from_secs(1);
@@ -1650,7 +1723,7 @@ mod tests {
         let fake = macbook();
         let g = DisplayGuard::new(fake.clone(), Some(file));
         let t = Instant::now();
-        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        let t = settle(&g, BuiltinMode::ExternalOnly, t);
         assert!(!fake.is_on(PANEL));
         hold_builtin_on(dir.path(), SystemTime::now() + Duration::from_secs(60)).unwrap();
         g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
@@ -1660,7 +1733,7 @@ mod tests {
         assert_eq!(fake.mirror_of(PANEL), None);
         // Expired: the mode is back.
         hold_builtin_on(dir.path(), SystemTime::now() - Duration::from_secs(1)).unwrap();
-        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        settle(&g, BuiltinMode::ExternalOnly, t);
         assert!(!fake.is_on(PANEL));
     }
 
@@ -1669,7 +1742,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fake = macbook();
         let g = DisplayGuard::new(fake.clone(), Some(dir.path().join("displays-off.json")));
-        g.reconcile_builtin(BuiltinMode::ExternalOnly, Instant::now());
+        settle(&g, BuiltinMode::ExternalOnly, Instant::now());
         assert!(!fake.is_on(PANEL));
         let said = builtin_on(fake.as_ref(), dir.path(), SystemTime::now()).unwrap();
         assert!(fake.is_on(PANEL), "{said}");
@@ -1693,21 +1766,94 @@ mod tests {
         let fake = macbook();
         let g = DisplayGuard::new(fake.clone(), None);
         let t = Instant::now();
-        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        g.reconcile_builtin(BuiltinMode::Mirror, t);
         let asked = fake.online_calls();
         for s in 1..5 {
-            g.reconcile_builtin(BuiltinMode::ExternalOnly, t + Duration::from_secs(s));
+            g.reconcile_builtin(BuiltinMode::Mirror, t + Duration::from_secs(s));
         }
         assert_eq!(fake.online_calls(), asked, "quiet within the tick");
         // A new mode is looked at at once.
         g.reconcile_builtin(
-            BuiltinMode::Mirror,
+            BuiltinMode::Extended,
             t + Duration::from_secs(5) - Duration::from_millis(1),
         );
         assert!(fake.online_calls() > asked);
         let asked = fake.online_calls();
-        g.reconcile_builtin(BuiltinMode::Mirror, t + Duration::from_secs(20));
+        g.reconcile_builtin(BuiltinMode::Extended, t + Duration::from_secs(20));
         assert!(fake.online_calls() > asked, "the safety tick");
+    }
+
+    /// T-379 (real log): the monitors were unplugged, the panel came on and 1.4 s later went off
+    /// again because the system still listed an external display for a moment. It must stay on.
+    #[test]
+    fn the_panel_stays_on_when_a_gone_external_is_listed_again_for_a_moment() {
+        let fake = macbook();
+        let g = DisplayGuard::new(fake.clone(), None);
+        let t = settle(&g, BuiltinMode::ExternalOnly, Instant::now());
+        assert!(!fake.is_on(PANEL));
+        fake.unplug(3, true);
+        fake.unplug(HDMI, true);
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t + OFF_WATCH);
+        assert!(fake.is_on(PANEL), "lost the externals: on within a second");
+        // The reconfiguration lists the dead display again.
+        fake.unplug(HDMI, false);
+        let blip = t + OFF_WATCH + Duration::from_millis(1400);
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, blip);
+        assert!(
+            fake.is_on(PANEL),
+            "a listing that has not settled proves nothing"
+        );
+        // It goes away for good, and it is never off in between.
+        fake.unplug(HDMI, true);
+        for ms in (0..10_000).step_by(500) {
+            g.reconcile_builtin(BuiltinMode::ExternalOnly, blip + Duration::from_millis(ms));
+            assert!(fake.is_on(PANEL), "off at +{ms} ms");
+        }
+    }
+
+    /// T-379: a display that really stays is trusted once it has been seen for the settle time.
+    #[test]
+    fn the_panel_goes_off_only_after_the_externals_stay_listed() {
+        let fake = macbook();
+        let g = DisplayGuard::new(fake.clone(), None);
+        let t = Instant::now();
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        // A listing that changes restarts the count.
+        fake.unplug(HDMI, true);
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t + OFF_SETTLE - OFF_WATCH);
+        fake.unplug(HDMI, false);
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t + OFF_SETTLE);
+        assert!(fake.is_on(PANEL));
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t + OFF_SETTLE * 2);
+        assert!(!fake.is_on(PANEL));
+    }
+
+    proptest::proptest! {
+        /// T-379, the invariant: whatever the externals do (listed, gone, back), the panel is
+        /// never off in a turn where no external display is listed (the agent turns every second).
+        #[test]
+        fn the_panel_is_never_off_without_an_external_screen(
+            steps in proptest::collection::vec((1000u64..3000, 0u8..4), 1..60),
+        ) {
+            let fake = macbook();
+            let g = DisplayGuard::new(fake.clone(), None);
+            let mut t = Instant::now();
+            for (ms, what) in steps {
+                t += Duration::from_millis(ms);
+                match what {
+                    0 => { fake.unplug(3, true); fake.unplug(HDMI, true); }
+                    1 => { fake.unplug(3, false); fake.unplug(HDMI, false); }
+                    2 => fake.unplug(HDMI, true),
+                    _ => {}
+                }
+                g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+                let listed = fake.online().unwrap().iter().any(|d| !d.builtin && d.enabled);
+                let on = fake.is_on(PANEL);
+                if !listed {
+                    proptest::prop_assert!(on, "no external listed and the panel is off");
+                }
+            }
+        }
     }
 
     /// T-374: after failures the panel is tried less and less often, never every second.
@@ -1722,7 +1868,8 @@ mod tests {
             g.reconcile_builtin(BuiltinMode::ExternalOnly, t + Duration::from_secs(s));
             s += 1;
         }
-        // Tries at 0, 1, 3, 7, 15, 31 and 63 s at the most: seven, not sixty.
-        assert!(fake.online_calls() <= 8, "{}", fake.online_calls());
+        // Four looks while the externals settle, then tries at 4, 5, 7, 11, 19 and 35 s: ten, not
+        // sixty.
+        assert!(fake.online_calls() <= 11, "{}", fake.online_calls());
     }
 }
