@@ -20,6 +20,7 @@
   import Logo from "./shell/Logo.svelte";
   import Chip from "./ui/Chip.svelte";
   import Icon from "./ui/Icon.svelte";
+  import Switch from "./ui/Switch.svelte";
 
   interface Props {
     store: Store;
@@ -123,6 +124,7 @@
   <div class="foot">
     <button type="button" class="lnk on" onclick={() => actions.showMain()}><Icon name="window" size={15} />Open</button>
     <span class="fill"></span>
+    <span class="sharing"><span class="mut ss">Share</span><Switch checked={desk.prefs.shareInput} label="Share keyboard and mouse" disabled={!store.can("share")} onchange={(on) => store.setShareInput(on)} /></span>
     <button type="button" class="lnk" aria-label="Leave" title="Leave" onclick={() => actions.quit()}><Icon name="power" size={15} stroke={2} /></button>
   </div>
 </div>
@@ -259,6 +261,13 @@
     gap: 14px;
     border-top: 1px solid #25272d;
     padding-top: 6px;
+  }
+  /* The 22 px switch keeps the foot at the height of its links. */
+  .sharing {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: -4px 0;
   }
   .lnk {
     font: inherit;

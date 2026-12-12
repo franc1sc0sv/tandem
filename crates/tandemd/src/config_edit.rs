@@ -253,6 +253,7 @@ pub fn with_desk(
     let prefs = section(&mut doc, "prefs")?;
     prefs.insert("cmd_ctrl", toml_edit::value(desk.prefs.cmd_ctrl));
     prefs.insert("drag_files", toml_edit::value(desk.prefs.drag_files));
+    prefs.insert("share_input", toml_edit::value(desk.prefs.share_input));
     prefs.remove("clipboard");
     fill_modules(&mut doc, &desk.modules)?;
     fill_data(&mut doc, &desk.data)?;
@@ -837,6 +838,16 @@ scale = 2.0
         assert_eq!(out.matches("builtin_display = {").count(), 1, "{out}");
     }
 
+    /// T-380: the switch survives a write and a read of `tandem.toml`.
+    #[test]
+    fn the_sharing_switch_is_saved_in_the_file() {
+        let text = format!("{PC}\n[prefs]\nshare_input = false\n");
+        let cfg = AgentConfig::from_toml(&text).unwrap();
+        assert!(!cfg.desk.prefs.share_input);
+        let out = with_keyboard(&text, Machine::B).unwrap();
+        assert!(!AgentConfig::from_toml(&out).unwrap().desk.prefs.share_input);
+    }
+
     #[test]
     fn the_keyboard_is_saved_without_touching_the_rest() {
         let text = format!("{PC}\n[input]\nserver = \"a\"\n\n[prefs]\ndrag_files = false\n");
@@ -1064,6 +1075,7 @@ scale = 2.0
                         prefs: tandem_core::InputPrefs {
                             cmd_ctrl: prefs.0,
                             drag_files: prefs.1,
+                            share_input: prefs.2,
                         },
                         modules: tandem_core::Modules {
                             a: modules.clone(),

@@ -66,6 +66,7 @@
 //! [prefs]
 //! cmd_ctrl = true
 //! drag_files = true
+//! share_input = true  # false: each machine keeps its own keyboard and mouse (T-380)
 //!
 //! # Modules the user turned off on each machine (the others, on).
 //! [modules.b]

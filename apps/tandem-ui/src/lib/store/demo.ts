@@ -731,7 +731,7 @@ export function demoDesk(o: DemoOptions): DeskView {
   return {
     ready: true,
     deskName: "My desk",
-    prefs: { cmdCtrl: true, dragFiles: false, clipboard: true },
+    prefs: { cmdCtrl: true, dragFiles: false, shareInput: true, clipboard: true },
     lockShortcut: ["ScrollLock"],
     locked: false,
     trouble: o.trouble,
@@ -873,7 +873,7 @@ export class DemoSource implements Source {
     return { ok: true };
   }
 
-  async setPrefs(p: { cmdCtrl: boolean; dragFiles: boolean }): Promise<ActResult> {
+  async setPrefs(p: { cmdCtrl: boolean; dragFiles: boolean; shareInput: boolean }): Promise<ActResult> {
     this.bump();
     this.set({ ...this.desk, prefs: { ...this.desk.prefs, ...p } });
     return { ok: true };

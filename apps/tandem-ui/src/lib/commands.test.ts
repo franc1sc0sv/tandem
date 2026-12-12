@@ -12,6 +12,7 @@ function ctx(can = true): CommandContext & { calls: string[] } {
     setPower: async (m, on) => (calls.push(`power:${m}:${on}`), { ok: true }),
     measureLink: async () => (calls.push("measure"), { ok: true }),
     lockHere: async (on) => (calls.push(`lock:${on}`), { ok: true }),
+    setShareInput: async (on) => (calls.push(`share:${on}`), { ok: true }),
     openWizard: (step?: number) => calls.push(step ? `wizard:${step}` : "wizard"),
     can: () => can,
   };

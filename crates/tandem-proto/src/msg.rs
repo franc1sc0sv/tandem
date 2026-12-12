@@ -2169,6 +2169,7 @@ pub(crate) mod samples {
             DeskPatch::Prefs(tandem_core::InputPrefs {
                 cmd_ctrl: false,
                 drag_files: true,
+                share_input: false,
             }),
             DeskPatch::Module {
                 machine: Machine::B,

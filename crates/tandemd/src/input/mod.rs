@@ -981,6 +981,17 @@ async fn server(sh: Arc<Shared>) {
             }
             continue;
         }
+        // Sharing off (T-380): the capture keeps running (scene shortcuts, the lock) and keeps
+        // track of what is pressed, but no session is open, so nothing crosses or is forwarded.
+        // The one that was open ended with `link_lost`: the cursor and the keys are back here.
+        let mut shared = sh.agent.subscribe_desk();
+        if !shared.borrow_and_update().prefs.share_input {
+            let until = until_sharing(&mut shared, true);
+            if d.idle(until).await.is_err() {
+                driver = None;
+            }
+            continue;
+        }
         let Some(active) = link.borrow_and_update().clone() else {
             let until = async {
                 tokio::select! {
@@ -1031,6 +1042,7 @@ async fn server(sh: Arc<Shared>) {
             tokio::select! {
                 () = until_role_changes(&mut role, me) => {}
                 () = until_peer_os_changes(&sh, &mut caps, peer) => {}
+                () = until_sharing(&mut shared, false) => {}
             }
         };
         let end = d.run_paths(&mut paths, stop).await;
@@ -1069,6 +1081,17 @@ async fn until_role_changes(role: &mut watch::Receiver<Machine>, me: Machine) {
         if *role.borrow() != me {
             return;
         }
+    }
+}
+
+/// Ends when the desk's "share keyboard and mouse" switch (T-380) is `on`: at once if it already is.
+/// `desk` is a receiver of its own, so that what it has seen does not hide a change from another use.
+async fn until_sharing(desk: &mut watch::Receiver<tandem_core::Desk>, on: bool) {
+    loop {
+        if desk.borrow_and_update().prefs.share_input == on {
+            return;
+        }
+        changed(desk).await;
     }
 }
 
@@ -1115,6 +1138,13 @@ async fn client(sh: Arc<Shared>, mut streams: mpsc::UnboundedReceiver<IncomingCh
     let mut role = sh.server.subscribe();
     let mut next = streams.recv().await;
     while let Some(inc) = next.take() {
+        // Sharing off (T-380): the other machine's session is refused; it ends on its side as
+        // soon as it learns of the change.
+        if !sh.agent.desk().prefs.share_input {
+            drop(inc);
+            next = streams.recv().await;
+            continue;
+        }
         let d = match driver.as_mut() {
             Some(d) => d,
             None => match new_client(&sh).await {
@@ -1137,7 +1167,15 @@ async fn client(sh: Arc<Shared>, mut streams: mpsc::UnboundedReceiver<IncomingCh
         let IncomingChannel { conn, stream, .. } = inc;
         let first = Path { conn, stream };
         role.borrow_and_update();
-        let stop = until_server(&mut role, sh.me);
+        let mut shared = sh.agent.subscribe_desk();
+        let stop = async {
+            tokio::select! {
+                () = until_server(&mut role, sh.me) => {}
+                // What is held is released and the cursor stays here, before the other machine
+                // has even heard of the change.
+                () = until_sharing(&mut shared, false) => {}
+            }
+        };
         let end = d
             .run_paths(Some(first), &mut paths::Incoming(&mut streams), stop)
             .await;

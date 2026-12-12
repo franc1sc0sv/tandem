@@ -33,8 +33,8 @@ describe("screenshot harness", () => {
     // T-113: and the whole screen.
     expect(desk?.min).toEqual(SIDEBAR_GATE);
     expect(SIDEBAR_GATE).toEqual({ similarity: 0.99, worstTile: 0.97 });
-    // The only thing masked is what D1 removes.
-    expect(desk?.ignore?.every((i) => i.reason.startsWith("D1"))).toBe(true);
+    // Only what D1 removes and the T-380 switch is masked.
+    expect(desk?.ignore?.every((i) => i.reason.startsWith("D1") || i.reason.startsWith("T-380"))).toBe(true);
   });
 
   it("the Machine page (T-115) has a threshold on the sidebar and on the content", () => {

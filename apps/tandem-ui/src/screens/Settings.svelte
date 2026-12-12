@@ -192,11 +192,11 @@
           {:else if tab === "keyboard"}
             <div class="row first">
               <span class="fill col">Swap Cmd and Ctrl between macOS and Windows<span class="mut sub">Copy is ⌘C on the Mac and Ctrl+C on the PC, with the same finger.</span></span>
-              <Switch checked={desk.prefs.cmdCtrl} label="Swap Cmd and Ctrl" onchange={(on) => store.setPrefs({ cmdCtrl: on, dragFiles: desk.prefs.dragFiles })} />
+              <Switch checked={desk.prefs.cmdCtrl} label="Swap Cmd and Ctrl" onchange={(on) => store.setPrefs({ cmdCtrl: on, dragFiles: desk.prefs.dragFiles, shareInput: desk.prefs.shareInput })} />
             </div>
             <div class="row">
               <span class="fill col">Drag between machines<span class="mut sub">With a button held down, the cursor does not cross the edge.</span></span>
-              <Switch checked={desk.prefs.dragFiles} label="Drag between machines" onchange={(on) => store.setPrefs({ cmdCtrl: desk.prefs.cmdCtrl, dragFiles: on })} />
+              <Switch checked={desk.prefs.dragFiles} label="Drag between machines" onchange={(on) => store.setPrefs({ cmdCtrl: desk.prefs.cmdCtrl, dragFiles: on, shareInput: desk.prefs.shareInput })} />
             </div>
             <div class="row">
               <span class="fill">Shared clipboard</span>
@@ -207,6 +207,10 @@
                   for (const m of machines) await store.setModule(m.id, "clipboard", on);
                 }}
               />
+            </div>
+            <div class="row share-row">
+              <span class="fill col">Share keyboard and mouse<span class="mut sub">Off, each machine keeps its own keyboard and mouse. The link, tunnels, clipboard and monitors keep working.</span></span>
+              <Switch checked={desk.prefs.shareInput} label="Share keyboard and mouse" disabled={!store.can("share")} onchange={(on) => store.setShareInput(on)} />
             </div>
           {:else if tab === "upd"}
             <Updates />

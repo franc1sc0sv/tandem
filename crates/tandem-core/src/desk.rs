@@ -56,6 +56,12 @@ pub struct InputPrefs {
     /// Drag files when crossing the edge (D14).
     #[serde(default = "yes")]
     pub drag_files: bool,
+    /// Share the keyboard and mouse between the two machines (T-380). Off, each machine keeps its
+    /// own input: the cursor never crosses and nothing is forwarded; the link, the tunnels, the
+    /// clipboard and the monitors keep working. It is part of the desk, so it travels and holds
+    /// for both machines.
+    #[serde(default = "yes")]
+    pub share_input: bool,
 }
 
 fn yes() -> bool {
@@ -67,6 +73,7 @@ impl Default for InputPrefs {
         InputPrefs {
             cmd_ctrl: true,
             drag_files: true,
+            share_input: true,
         }
     }
 }
@@ -729,6 +736,26 @@ mod tests {
         let mut broken = known();
         broken.screens = vec![screen(Machine::A, "x"), screen(Machine::A, "x")];
         assert_eq!(mine.receive(&v(2, 0, Machine::B, broken)), None);
+    }
+
+    /// T-380: sharing the input is on by default, flipping it is an edit like any other and a
+    /// desk written before the field existed reads as on.
+    #[test]
+    fn sharing_the_input_is_on_by_default_and_flipping_it_is_an_edit() {
+        assert!(InputPrefs::default().share_input);
+        let cur = v(4, 100, Machine::B, known());
+        let off = InputPrefs {
+            share_input: false,
+            ..cur.desk.prefs
+        };
+        let next = cur
+            .edit(DeskPatch::Prefs(off), Machine::A, 200)
+            .unwrap()
+            .unwrap();
+        assert!(!next.desk.prefs.share_input);
+        assert_eq!(next.stamp.rev, 5);
+        let old: InputPrefs = toml::from_str("cmd_ctrl = false").unwrap();
+        assert!(old.share_input && !old.cmd_ctrl);
     }
 
     #[test]

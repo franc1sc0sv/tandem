@@ -168,9 +168,9 @@ describe("Keyboard and mouse", () => {
     await userEvent.click(tab(/Keyboard and mouse/));
     const was = store.desk.prefs;
     await userEvent.click(screen.getByRole("switch", { name: "Swap Cmd and Ctrl" }));
-    expect(set).toHaveBeenLastCalledWith({ cmdCtrl: !was.cmdCtrl, dragFiles: was.dragFiles });
+    expect(set).toHaveBeenLastCalledWith({ cmdCtrl: !was.cmdCtrl, dragFiles: was.dragFiles, shareInput: was.shareInput });
     await userEvent.click(screen.getByRole("switch", { name: "Drag between machines" }));
-    expect(set).toHaveBeenLastCalledWith({ cmdCtrl: !was.cmdCtrl, dragFiles: !was.dragFiles });
+    expect(set).toHaveBeenLastCalledWith({ cmdCtrl: !was.cmdCtrl, dragFiles: !was.dragFiles, shareInput: was.shareInput });
     expect(screen.getByRole("switch", { name: "Swap Cmd and Ctrl" })).toHaveAttribute("aria-checked", String(!was.cmdCtrl));
   });
 

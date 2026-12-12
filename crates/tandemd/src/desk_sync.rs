@@ -26,6 +26,13 @@ pub fn fingerprint(desk: &Desk) -> String {
         json.truncate(json.len() - unused.len());
         json.push(b'}');
     }
+    // Likewise `share_input` (T-380): while sharing is on (the default) the fingerprint is the one
+    // earlier versions wrote. A string inside the JSON cannot contain this text: its quotes
+    // would be escaped.
+    let shared = br#","share_input":true"#;
+    if let Some(at) = json.windows(shared.len()).position(|w| w == shared) {
+        json.drain(at..at + shared.len());
+    }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in json {
         h ^= u64::from(b);
@@ -74,6 +81,11 @@ mod tests {
     fn an_unused_builtin_display_keeps_the_old_fingerprint() {
         let d = desk(&["34"]);
         let mut json = serde_json::to_vec(&d).unwrap();
+        // The fingerprint also leaves out `share_input` while it is on (T-380).
+        let text = String::from_utf8(json)
+            .unwrap()
+            .replace(r#","share_input":true"#, "");
+        json = text.into_bytes();
         let cut = json.len() - br#","builtin_display":{"a":null,"b":null}}"#.len();
         json.truncate(cut);
         json.push(b'}');
@@ -89,6 +101,26 @@ mod tests {
         used.builtin_display
             .set(Machine::B, tandem_core::BuiltinMode::Extended);
         assert_ne!(fingerprint(&used), fingerprint(&d));
+    }
+
+    /// Sharing on is the default and leaves the fingerprint of earlier versions; turning it off
+    /// changes it (T-380).
+    #[test]
+    fn sharing_on_keeps_the_old_fingerprint_and_off_changes_it() {
+        let d = desk(&["34"]);
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(json.contains(r#","share_input":true"#));
+        let json = json.replace(r#","share_input":true"#, "");
+        let old = json.replace(r#","builtin_display":{"a":null,"b":null}}"#, "}");
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in old.bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        assert_eq!(fingerprint(&d), format!("{h:016x}"));
+        let mut off = d.clone();
+        off.prefs.share_input = false;
+        assert_ne!(fingerprint(&off), fingerprint(&d));
     }
 
     #[test]
