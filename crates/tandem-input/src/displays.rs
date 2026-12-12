@@ -8,8 +8,25 @@ use tandem_core::DisplayKey;
 
 use crate::geometry::Rect;
 
-/// A screen as the system lists it: its bounds and, if the system says, its EDID identity.
-pub type Display = (Rect, Option<DisplayKey>);
+/// A screen as the system lists it: its bounds, if the system says its EDID identity, and
+/// whether it is the machine's own panel (a MacBook's, T-378).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Display {
+    pub rect: Rect,
+    pub key: Option<DisplayKey>,
+    pub builtin: bool,
+}
+
+impl Display {
+    /// An external screen.
+    pub fn external(rect: Rect, key: Option<DisplayKey>) -> Self {
+        Display {
+            rect,
+            key,
+            builtin: false,
+        }
+    }
+}
 
 /// The registry key that holds the EDID of a monitor on Windows, from the device interface
 /// name `EnumDisplayDevicesW` gives with `EDD_GET_DEVICE_INTERFACE_NAME`

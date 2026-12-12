@@ -299,8 +299,46 @@ impl Agent {
     pub(super) fn reconcile_monitors(&self) {
         self.monitors.set_desk(&self.desk());
         self.introduce_monitors();
+        self.migrate_panel_ids();
         self.learn_screens();
         self.recognize_scene();
+    }
+
+    /// Once per machine, on a Mac: the screen ids saved before the built-in panel had its own
+    /// (T-378) are rewritten by EDID, or cleared when their monitor cannot be told. A marker next
+    /// to `tandem.toml` says it was done. Not before the monitors' and the screens' identities
+    /// are both known.
+    fn migrate_panel_ids(&self) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let Some(marker) = self
+            .config_path()
+            .map(|p| p.with_file_name("screen-ids-v2"))
+        else {
+            return;
+        };
+        let keys = self.monitors.keys();
+        let screens = self.monitors.screens();
+        if marker.exists() || keys.is_empty() || screens.is_empty() {
+            return;
+        }
+        let _editing = self.edit();
+        let mut desk = self.desk();
+        let changed =
+            crate::input::screens::migrate_panel_ids(&mut desk, self.machine(), &keys, &screens);
+        if changed {
+            if let Err(e) = desk.validate() {
+                tracing::warn!("the migrated screen ids would leave the desk invalid: {e}");
+                return;
+            }
+            tracing::info!("screen ids saved before the built-in panel had its own were remapped");
+            self.desk.send_replace(desk);
+            self.bump_desk();
+        }
+        if let Err(e) = std::fs::write(&marker, b"1") {
+            tracing::warn!("could not write {}: {e}", marker.display());
+        }
     }
 
     /// This machine's end of each cable gets the screen the monitor is here (T-340), from the

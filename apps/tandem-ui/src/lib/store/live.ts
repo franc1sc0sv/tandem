@@ -204,6 +204,13 @@ export function deskFromSnapshot(raw: Snapshot, live: LiveByMachine = {}, networ
   };
 }
 
+/** The id the agent gives a machine's own panel (`tandemd`'s `screens::BUILTIN_ID`, T-378). */
+export const BUILTIN_SCREEN = "builtin";
+
+function panelName(mac: boolean): string {
+  return mac ? "MacBook" : "Laptop";
+}
+
 /**
  * The arrangement screens according to the desk: those declared by each machine, or one per
  * machine if it declared none. A screen that is a monitor of the desk's `[[cables]]` (the end of
@@ -249,14 +256,16 @@ export function layoutFromDesk(snap: Extract<Snapshot, { kind: "connected" }>): 
     });
     const at = placePhysical(parts.map((p) => p.part));
     parts.forEach(({ s, mon, part }, i) => {
-      const short = mon ? shortMonitor(mon.name, mon.sizeMm) : s.id;
+      // The machine's own panel (T-378): not a monitor of the desk, a laptop screen of that machine.
+      const panel = !mon && s.id === BUILTIN_SCREEN;
+      const short = mon ? shortMonitor(mon.name, mon.sizeMm) : panel ? panelName(mac) : s.id;
       const sized = mon?.sizeMm !== undefined;
       screens.push({
         id: `${m}:${s.id}`,
         machine: m,
-        name: mon?.name ?? s.id,
+        name: mon?.name ?? (panel ? `${panelName(mac)} · ${name}` : s.id),
         short,
-        ask: mon ? `the ${short}` : s.id,
+        ask: mon || panel ? `the ${short}` : s.id,
         x: at[i]?.x ?? 0,
         y: at[i]?.y ?? 0,
         w: part.pw,
@@ -268,7 +277,7 @@ export function layoutFromDesk(snap: Extract<Snapshot, { kind: "connected" }>): 
         usable: true,
         line: name,
         native: { id: s.id, x: s.x, y: s.y, w: s.width, h: s.height },
-        ...(mon ? { external: true, stand: standOf(mon.name, mon.sizeMm) } : {}),
+        ...(mon ? { external: true, stand: standOf(mon.name, mon.sizeMm) } : panel ? { external: false } : {}),
         ...(dim[m][s.id] !== undefined ? { dim: dim[m][s.id] } : {}),
       });
     });

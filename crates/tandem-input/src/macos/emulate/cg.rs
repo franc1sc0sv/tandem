@@ -8,10 +8,10 @@ use std::time::Duration;
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
-    CGDirectDisplayID, CGDisplayBounds, CGDisplayModelNumber, CGDisplaySerialNumber,
-    CGDisplayVendorNumber, CGError, CGEvent, CGEventField, CGEventFlags, CGEventSource,
-    CGEventSourceStateID, CGEventTapLocation, CGEventType, CGGetActiveDisplayList, CGMouseButton,
-    CGScrollEventUnit,
+    CGDirectDisplayID, CGDisplayBounds, CGDisplayIsBuiltin, CGDisplayModelNumber,
+    CGDisplaySerialNumber, CGDisplayVendorNumber, CGError, CGEvent, CGEventField, CGEventFlags,
+    CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType, CGGetActiveDisplayList,
+    CGMouseButton, CGScrollEventUnit,
 };
 use objc2_foundation::{NSUserDefaults, ns_string};
 
@@ -209,7 +209,7 @@ impl MacSink for CgSink {
     }
 
     fn screens(&mut self) -> Result<Vec<Rect>, EmulateError> {
-        Ok(displays()?.into_iter().map(|(r, _)| r).collect())
+        Ok(displays()?.into_iter().map(|d| d.rect).collect())
     }
 
     fn double_click_interval(&mut self) -> Duration {
@@ -244,9 +244,13 @@ pub fn displays() -> Result<Vec<Display>, EmulateError> {
                 CGDisplayModelNumber(id),
                 CGDisplaySerialNumber(id),
             );
-            (rect, key)
+            Display {
+                rect,
+                key,
+                builtin: CGDisplayIsBuiltin(id),
+            }
         })
-        .filter(|(r, _)| r.width > 0 && r.height > 0)
+        .filter(|d| d.rect.width > 0 && d.rect.height > 0)
         .collect())
 }
 

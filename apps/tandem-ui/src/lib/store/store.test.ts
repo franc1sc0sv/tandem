@@ -431,6 +431,33 @@ describe("real source", () => {
     expect(a!.native).toMatchObject({ id: "m32", w: 1920 });
   });
 
+  it("T-378: the Mac's own panel is a laptop screen of that machine in the Desk and Arrangement", () => {
+    const snap = connected({
+      agent: "a",
+      desk: {
+        machines: { a: { os: "windows", name: "PC", color: "#6cc59a" }, b: { os: "macos", name: "FJ-MAC", color: "#d9a75a" } },
+        screens: [],
+        arrangement: null,
+        scenes: [],
+      },
+      input: {
+        server: "a", hub_here: null, session: true, locked: false, missing: [], problem: null, defined: true,
+        screens: [{ id: "screen-1", x: 0, y: 0, width: 1920, height: 1080, scale_milli: 1000 }],
+        peer_screens: [
+          { id: "builtin", x: -1512, y: 0, width: 1512, height: 982, scale_milli: 1000 },
+          { id: "screen-1", x: 0, y: 0, width: 2560, height: 1440, scale_milli: 1000 },
+        ],
+      },
+    });
+    if (snap.kind !== "connected") throw new Error("snapshot");
+    const { screens } = layoutFromDesk(snap);
+    const peer = screens.filter((s) => s.machine === "b");
+    expect(peer.map((s) => s.id)).toEqual(["b:builtin", "b:screen-1"]);
+    expect(peer[0]).toMatchObject({ short: "MacBook", ask: "the MacBook", external: false, res: "1512 × 982" });
+    expect(peer[0]!.name).toMatch(/^MacBook · \S+/);
+    expect(peer[0]!.x).toBeLessThan(peer[1]!.x);
+  });
+
   it("T-340: Live desktops draws the shared 34\" once, on the machine it shows", () => {
     const m34 = { id: "m34", x: 0, y: 0, width: 3440, height: 1440, scale_milli: 1000 };
     const report = (input: "display_port" | "hdmi") => ({ id: "lc34", input, power_on: true, signal: true, events: [] });

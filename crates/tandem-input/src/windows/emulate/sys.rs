@@ -334,7 +334,7 @@ fn monitors() -> Result<Vec<Rect>, EmulateError> {
 pub fn displays() -> Result<Vec<Display>, EmulateError> {
     Ok(enumerate()?
         .into_iter()
-        .map(|o| (o.rect, edid_key(&o.device)))
+        .map(|o| Display::external(o.rect, edid_key(&o.device)))
         .collect())
 }
 
