@@ -1127,16 +1127,9 @@ export class DemoSource implements Source {
     return { ok: true, text: `${m.name} forgotten` };
   }
 
-  async setPower(machine: Machine, on: boolean): Promise<ActResult> {
-    const m = this.desk.machines[machine];
-    if (!m) return { ok: false, reason: "That machine is not known" };
-    if (m.here) return { ok: false, reason: "This machine cannot be powered off from here" };
-    const spec = demoDesk(this.opts).machines[machine];
-    this.set({
-      ...this.desk,
-      machines: { ...this.desk.machines, [machine]: { ...m, power: on ? "on" : "off", resources: on ? (spec?.resources ?? null) : null, live: on ? (spec?.live ?? null) : null } },
-    });
-    return { ok: true, text: on ? `${m.name} powered on` : `${m.name} powered off` };
+  /** In the demo there is nothing to cut: it only answers. */
+  async refreshConnection(): Promise<ActResult> {
+    return { ok: true, text: "Connection refreshed" };
   }
 
   /** Instantly measures what each path gives in the demo. */

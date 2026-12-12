@@ -43,6 +43,7 @@ describe("lib/states: which cards apply", () => {
   it("with `example` (`?demo&states`) the nine cards carry the mockup texts, only in the example gallery", () => {
     const cards = stateCards(base, { ...GALLERY, example: true });
     expect(cards).toHaveLength(9);
+    expect(screen.queryByRole("button", { name: /Power on/ })).toBeNull();
     expect(JSON.stringify(cards)).toContain("epoch 9/20 · loss 0.0371");
     expect(cards.find((c) => c.id === "unsupported")?.title).toBe("Unsupported monitor");
     expect(JSON.stringify(stateCards(base, GALLERY))).not.toContain("3 min were recovered");
@@ -96,7 +97,7 @@ describe("States screen", () => {
     await mount();
     expect(screen.getByRole("heading", { level: 1, name: "Trouble states" })).toBeInTheDocument();
     expect(screen.getAllByRole("article")).toHaveLength(9);
-    for (const name of ["Pair the other machine", "Power on", "View in Tunnels", "Retry", "Open System Settings"]) {
+    for (const name of ["Pair the other machine", "View in Tunnels", "Retry", "Open System Settings"]) {
       expect(screen.getByRole("button", { name: new RegExp(name) })).toBeInTheDocument();
     }
   });
@@ -123,11 +124,9 @@ describe("States screen", () => {
     expect(open).toHaveBeenCalledTimes(1);
   });
 
-  it("\"Power on\" turns on the other machine", async () => {
-    const store = await mount();
-    const power = vi.spyOn(store, "setPower");
-    await userEvent.click(screen.getByRole("button", { name: /Power on/ }));
-    expect(power).toHaveBeenCalledWith("b", true);
+  it("the \"machine off\" card offers no way to turn the machine on", async () => {
+    await mount();
+    expect(screen.queryByRole("button", { name: /Power on/ })).toBeNull();
   });
 
   it("\"View in Tunnels\" navigates to Tunnels", async () => {

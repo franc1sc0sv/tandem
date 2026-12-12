@@ -10,7 +10,6 @@
 
   const store = useStore();
   const desk = $derived(store.desk);
-  const peer = $derived(desk.machines[desk.here === "a" ? "b" : "a"]);
   const ICON: Record<Trouble, IconName> = { none: "check", "no-agent": "warn", "peer-off": "power", "link-down": "wifi", permissions: "lock" };
 </script>
 
@@ -20,8 +19,8 @@
     <span class="ic"><Icon name={ICON[desk.trouble]} size={16} stroke={2.2} color="#9a9da6" /></span>
     <b>{desk.troubleText}</b>
     <span class="fill"></span>
-    {#if desk.trouble === "peer-off" && peer && store.can("power")}
-      <Button icon="power" variant="pri" onclick={() => store.setPower(peer.id, true)}>Power on {peer.name}</Button>
+    {#if desk.trouble === "link-down" && store.can("refresh")}
+      <Button icon="refresh" motion="spin" onclick={() => store.refreshConnection()}>Refresh connection</Button>
     {:else if desk.trouble === "link-down" && store.can("measure")}
       <Button icon="refresh" motion="spin" onclick={() => store.measureLink()}>Test again</Button>
     {:else if desk.trouble === "permissions"}

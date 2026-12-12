@@ -6,7 +6,7 @@
   import { KEEP_WALL, previewWall } from "../lib/monitors";
   import { formatHash } from "../lib/routes";
   import { codesOfAccel, compatible, draftOf, newDraft, problemOf, sceneOf, shortcutText, type Draft, type Pick } from "../lib/scenes";
-  import type { BuiltinMode, Machine } from "../lib/model";
+  import type { BuiltinMode, Machine, SceneSharing } from "../lib/model";
   import { readCombo } from "../lib/shortcuts";
   import Button from "../ui/Button.svelte";
 
@@ -57,6 +57,17 @@
     { value: "mirror", label: "Mirror" },
   ];
   const macs = $derived((["a", "b"] as const).flatMap((m) => (desk.machines[m]?.builtinDisplay !== undefined ? [{ id: m, name: desk.machines[m].name }] : [])));
+
+  // Whether the keyboard and mouse cross while this scene is active (T-381).
+  const SHARING_CHOICES: { value: SceneSharing; label: string }[] = [
+    { value: "desk", label: "Follow the desk" },
+    { value: "share", label: "Share" },
+    { value: "stop", label: "Don’t share" },
+  ];
+
+  function chooseSharing(value: SceneSharing) {
+    if (draft) draft = { ...draft, sharing: value };
+  }
 
   function chooseBuiltin(machine: Machine, mode: BuiltinMode | "") {
     if (!draft) return;
@@ -157,6 +168,15 @@
             <span class="mut note">While this scene is active. Without a monitor showing {m.name}, the built-in display is always on.</span>
           </div>
         {/each}
+        <div class="f" data-testid="scene-sharing">
+          <span class="lbl">Keyboard and mouse</span>
+          <div class="seg" role="radiogroup" aria-label="Keyboard and mouse in this scene">
+            {#each SHARING_CHOICES as o (o.value)}
+              <button type="button" role="radio" class="sb" class:on={o.value === d.sharing} aria-checked={o.value === d.sharing} tabindex={o.value === d.sharing ? 0 : -1} onclick={() => chooseSharing(o.value)}>{o.label}</button>
+            {/each}
+          </div>
+          <span class="mut note">While this scene is active. “Don’t share” keeps the cursor on each machine, with the link and the screens as they are.</span>
+        </div>
         <div class="f">
           <span class="lbl" id="shortcut">Shortcut</span>
           <div class="krow">

@@ -134,11 +134,11 @@ describe("screens", () => {
     expect(screen.getByRole("button", { name: /Game/ })).toHaveAttribute("aria-pressed", "true");
   });
 
-  it("a trouble state replaces the Desk and offers the action", async () => {
+  it("a trouble state replaces the Desk and offers no power control", async () => {
     const { store } = await mountShell("demo&still&trouble=peer-off");
     expect(screen.getByText("PC-Desktop is off")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Power on PC-Desktop" }));
-    await vi.waitFor(() => expect(store.desk.machines.b?.power).toBe("on"));
+    expect(screen.queryByRole("button", { name: /Power on/ })).toBeNull();
+    expect(store.desk.machines.b?.power).not.toBe("on");
   });
 
   it("a machine's modules are turned off with its switch", async () => {

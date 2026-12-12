@@ -2,7 +2,7 @@
 // (`F-NewScene`). Pure.
 
 import { shortMonitor } from "./monitors";
-import type { BuiltinMode, Machine, SceneJson } from "./model";
+import type { BuiltinMode, Machine, SceneJson, SceneSharing } from "./model";
 import { formatAccel, isKey } from "./shortcuts";
 import type { MonitorUi, SceneView } from "./store/types";
 
@@ -74,6 +74,8 @@ export interface Draft {
   shortcut: string[];
   /** The built-in display mode of each Mac in this scene; what is missing follows the desk (T-374). */
   builtin: Partial<Record<Machine, BuiltinMode>>;
+  /** Whether the scene shares the keyboard and mouse (T-381): follow the desk, share or do not share. */
+  sharing: SceneSharing;
   /** What the screen does not edit (arrangement, required machine, icon) is preserved. */
   base: SceneJson | null;
 }
@@ -88,7 +90,7 @@ export function compatible(monitors: MonitorUi[]): MonitorUi[] {
 
 /** Draft of a new scene: each compatible monitor, unchanged. */
 export function newDraft(monitors: MonitorUi[]): Draft {
-  return { id: null, name: "", picks: Object.fromEntries(compatible(monitors).map((m) => [m.id, "keep" as Pick])), shortcut: [], builtin: {}, base: null };
+  return { id: null, name: "", picks: Object.fromEntries(compatible(monitors).map((m) => [m.id, "keep" as Pick])), shortcut: [], builtin: {}, sharing: "desk", base: null };
 }
 
 export function draftOf(s: SceneView, monitors: MonitorUi[]): Draft {
@@ -100,7 +102,7 @@ export function draftOf(s: SceneView, monitors: MonitorUi[]): Draft {
     const mode = s.raw?.builtin_display?.[m];
     if (mode) builtin[m] = mode;
   }
-  return { id: s.id, name: s.name, picks, shortcut: s.shortcut, builtin, base: s.raw };
+  return { id: s.id, name: s.name, picks, shortcut: s.shortcut, builtin, sharing: s.raw?.input_sharing ?? "desk", base: s.raw };
 }
 
 export type Problem = { field: "name" | "shortcut"; text: string };
@@ -118,5 +120,5 @@ export function problemOf(d: Draft, others: SceneView[]): Problem | null {
 /** The scene that is saved: what was edited on top of what it already had. A new one goes without an id: the agent gives it one. */
 export function sceneOf(d: Draft): SceneJson {
   const monitors = Object.entries(d.picks).flatMap(([monitor, p]) => (p === "keep" ? [] : [[monitor, p] as [string, Machine]]));
-  return { id: d.id ?? "", name: d.name.trim(), icon: d.base?.icon, monitors, layout: d.base?.layout ?? null, require_on: d.base?.require_on ?? null, ...(d.base?.both_on ? { both_on: true } : {}), ...(d.builtin.a || d.builtin.b || d.base?.builtin_display ? { builtin_display: { a: d.builtin.a ?? null, b: d.builtin.b ?? null } } : {}), shortcut: d.shortcut };
+  return { id: d.id ?? "", name: d.name.trim(), icon: d.base?.icon, monitors, layout: d.base?.layout ?? null, require_on: d.base?.require_on ?? null, ...(d.base?.both_on ? { both_on: true } : {}), ...(d.builtin.a || d.builtin.b || d.base?.builtin_display ? { builtin_display: { a: d.builtin.a ?? null, b: d.builtin.b ?? null } } : {}), ...(d.sharing !== "desk" || d.base?.input_sharing ? { input_sharing: d.sharing } : {}), shortcut: d.shortcut };
 }

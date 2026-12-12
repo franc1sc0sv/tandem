@@ -84,18 +84,15 @@ describe("V3-Desk in demo mode", () => {
     expect(screen.getByRole("link", { name: "Edit scenes" })).toHaveAttribute("href", "#/monitors");
   });
 
-  it("power the other machine off and on from its power card", async () => {
+  it("the machine cards have no power controls", async () => {
     await mount();
-    const card = within(screen.getByRole("group", { name: "Power of PC-Desktop" }));
-    await userEvent.click(card.getByRole("button", { name: "Power off" }));
-    expect(await card.findByRole("button", { name: "Power on" })).toBeEnabled();
-    await userEvent.click(card.getByRole("button", { name: "Power on" }));
-    expect(await card.findByRole("button", { name: "Power off" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Power of PC-Desktop" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Power (on|off)/ })).toBeNull();
   });
 
-  it("does not offer power if the other machine is not paired or is already lost", async () => {
-    await mount("demo&still&trouble=link-down");
-    expect(screen.queryByRole("group", { name: "Power of PC-Desktop" })).toBeNull();
+  it("refreshing the connection is next to the link", async () => {
+    await mount();
+    expect(screen.getByRole("button", { name: /Refresh/ })).toBeEnabled();
   });
 
   it("the cursor dot appears with the first sample and the edge does not flash by itself", async () => {
@@ -214,10 +211,10 @@ describe("against the agent (IPC)", () => {
     expect(dot(container)).toBeNull();
   });
 
-  it("powering off the other machine goes to the agent", async () => {
+  it("refreshing the connection goes to the agent", async () => {
     const { act } = await mountLive();
-    await userEvent.click(screen.getByRole("button", { name: "Power off" }));
-    expect(act).toHaveBeenCalledWith({ kind: "set_power", machine: "b", on: false });
+    await userEvent.click(screen.getByRole("button", { name: /Refresh/ }));
+    expect(act).toHaveBeenCalledWith({ kind: "refresh_connection" });
   });
 });
 

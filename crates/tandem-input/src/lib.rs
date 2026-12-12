@@ -16,6 +16,7 @@ pub mod macos;
 pub mod priority;
 pub mod rescue;
 pub mod session;
+pub mod wake;
 pub mod windows;
 
 pub use event::{Button, HidUsage, InputEvent, KeyState, ModifierKey, Modifiers, Scroll};

@@ -44,6 +44,6 @@ pub use monitor::{
     link_screens, screen_outdated,
 };
 pub use plan::{Abilities, Plan, PlanError, Step};
-pub use scene::{MonitorId, Scene, default_scenes};
+pub use scene::{MonitorId, Scene, SceneSharing, default_scenes};
 pub use state::{Powered, State};
 pub use txn::{Executor, TxnError, TxnReport, run};

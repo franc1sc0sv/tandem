@@ -64,23 +64,24 @@ async function openPalette(store: Store) {
 }
 
 describe("palette against the real agent (IPC)", () => {
-  it("lists what the agent can do: power off the other machine and measure the link; no scenes", async () => {
+  it("lists what the agent can do: refresh the connection and measure the link; no scenes; nothing to turn machines on or off", async () => {
     const { bridge } = fakeBridge(connected());
     const store = new Store(new LiveSource(bridge), { hash: "#/desk" });
     await store.start();
     await openPalette(store);
-    expect(screen.getByRole("option", { name: /Power off Workshop/ })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /Refresh connection/ })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /Power (on|off)/ })).toBeNull();
     expect(screen.getByRole("option", { name: /Measure the link/ })).toBeInTheDocument();
     expect(screen.queryByRole("option", { name: /Apply/ })).toBeNull();
   });
 
-  it("\"Power off Workshop\" asks set_power of the agent and closes the palette", async () => {
+  it("\"Refresh connection\" asks refresh_connection of the agent and closes the palette", async () => {
     const { bridge, act } = fakeBridge(connected());
     const store = new Store(new LiveSource(bridge), { hash: "#/desk" });
     await store.start();
     await openPalette(store);
-    await userEvent.click(screen.getByRole("option", { name: /Power off Workshop/ }));
-    expect(act).toHaveBeenCalledWith({ kind: "set_power", machine: "a", on: false });
+    await userEvent.click(screen.getByRole("option", { name: /Refresh connection/ }));
+    expect(act).toHaveBeenCalledWith({ kind: "refresh_connection" });
     expect(store.paletteOpen).toBe(false);
   });
 
@@ -93,13 +94,12 @@ describe("palette against the real agent (IPC)", () => {
     expect(act).toHaveBeenCalledWith({ kind: "measure_link", path: "wifi" });
   });
 
-  it("with the other machine off it offers \"Power on\"", async () => {
-    const { bridge, act } = fakeBridge(connected({ state: { on: { a: false, b: true } } }));
+  it("with the other machine off it still offers no power command", async () => {
+    const { bridge } = fakeBridge(connected({ state: { on: { a: false, b: true } } }));
     const store = new Store(new LiveSource(bridge), { hash: "#/desk" });
     await store.start();
     await openPalette(store);
-    await userEvent.click(screen.getByRole("option", { name: /Power on Workshop/ }));
-    expect(act).toHaveBeenCalledWith({ kind: "set_power", machine: "a", on: true });
+    expect(screen.queryByRole("option", { name: /Power on/ })).toBeNull();
   });
 });
 
@@ -115,12 +115,12 @@ describe("palette in demo mode", () => {
     expect(store.paletteOpen).toBe(false);
   });
 
-  it("powers off the other machine and the \"Machines\" group offers \"Power on\"", async () => {
+  it("the \"Machines\" group offers to refresh the connection, not to power machines", async () => {
     const store = new Store(new DemoSource(demoOptions("demo&still")), { hash: "#/desk" });
     await store.start();
     await openPalette(store);
-    await userEvent.click(screen.getByRole("option", { name: /Power off PC-Desktop/ }));
-    await vi.waitFor(() => expect(store.desk.machines.b?.power).not.toBe("on"));
+    expect(screen.getByRole("option", { name: /Refresh connection/ })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /Power (on|off)/ })).toBeNull();
   });
 
   it("the backdrop closes the palette with a click and returns the focus", async () => {
@@ -134,13 +134,14 @@ describe("palette in demo mode", () => {
 });
 
 describe("tray against the real agent (IPC)", () => {
-  it("shows the trouble state with one line and, if the other machine is off, \"Power on\" turns it on", async () => {
+  it("shows the trouble state with one line and no way to power the machine on; Refresh asks the agent", async () => {
     const { bridge, act } = fakeBridge(connected({ state: { on: { a: false, b: true } } }));
     const store = new Store(new LiveSource(bridge), null, TRAY_TOPICS);
     render(Tray, { store, actions: { showMain: vi.fn(), quit: vi.fn() } });
     await vi.waitFor(() => expect(screen.getByText("Workshop is off")).toBeInTheDocument());
-    await userEvent.click(screen.getByRole("button", { name: "Power on" }));
-    expect(act).toHaveBeenCalledWith({ kind: "set_power", machine: "a", on: true });
+    expect(screen.queryByRole("button", { name: "Power on" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: /Refresh/ }));
+    expect(act).toHaveBeenCalledWith({ kind: "refresh_connection" });
   });
 
   it("with no agent it says so and offers no useless buttons", async () => {

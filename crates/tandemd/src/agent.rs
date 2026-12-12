@@ -23,6 +23,7 @@ mod env;
 mod modules;
 mod monitors;
 mod net;
+mod refresh;
 mod scenes;
 mod setup;
 mod update;
@@ -30,6 +31,7 @@ mod wol;
 
 pub use cursor::CursorWatch;
 pub use env::ResourceWatch;
+pub use refresh::{INPUT_RELEASE_CAP, LinkRefresh};
 pub use scenes::{SceneBackend, SceneShortcuts, UNKNOWN_SHOWS};
 
 use crate::capabilities;
@@ -94,6 +96,10 @@ pub struct Agent {
     /// How pairing is going; updated by the network.
     pairing_status: watch::Sender<PairingStatus>,
     pairing: Mutex<Option<Arc<dyn PairingControl>>>,
+    /// Cuts and rebuilds the paths to the other machine (T-381).
+    link_refresh: Mutex<Option<Arc<dyn LinkRefresh>>>,
+    /// A refresh is under way: the input engine keeps its sessions closed.
+    refreshing: watch::Sender<bool>,
     /// The keyboard and mouse as the UI sees them; updated by [`crate::input`].
     input_status: watch::Sender<InputStatus>,
     /// What the other agent sends for the keyboard and mouse.
@@ -415,6 +421,8 @@ impl Agent {
             connection: crate::connection::Feed::default(),
             pairing_status: watch::Sender::new(PairingStatus::Idle),
             pairing: Mutex::new(None),
+            link_refresh: Mutex::new(None),
+            refreshing: watch::Sender::new(false),
             input_status: watch::Sender::new(input),
             inbox: PeerInbox::new(),
             drag: crate::drag::DragHub::default(),
@@ -1357,6 +1365,7 @@ impl Agent {
                 self.permission_requests.send_modify(|n| *n += 1);
                 Reply::Done
             }
+            UiCommand::RefreshConnection => self.start_refresh(),
             UiCommand::CheckLocalNetwork => {
                 if self.local_network().is_none() {
                     Reply::Rejected(

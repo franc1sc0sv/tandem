@@ -266,6 +266,8 @@ impl DeskBuilder {
         let pc_links = links(&pc, &mac, pc_up_tx)?;
         mac.set_peer(mac_links.clone());
         pc.set_peer(pc_links.clone());
+        mac.set_link_refresh(Arc::new(crate::net::SimRefresh::new(net.clone())));
+        pc.set_link_refresh(Arc::new(crate::net::SimRefresh::new(net.clone())));
         // Each machine's interfaces: cables plugged in later (T-094) change them
         // and the link manager follows them, as in the real agent.
         let cables = [FakeInterfaces::new(vec![]), FakeInterfaces::new(vec![])];

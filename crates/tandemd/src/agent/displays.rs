@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use tandem_core::{BuiltinMode, Config, Machine, MonitorInput, Scene};
 use tandem_input::displays::DisplayControl;
+use tandem_input::wake::WakeEvents;
+use tandem_proto::{Connection, PeerStatus};
 use tokio::task::JoinHandle;
 
 use super::Agent;
@@ -24,6 +26,16 @@ impl Agent {
     /// Starts display control with `guard`: first it turns back on what a previous run left off,
     /// then it follows the monitors. The orchestrator wakes the displays before each switch.
     pub fn start_displays(self: &Arc<Self>, guard: Arc<DisplayGuard>) -> JoinHandle<()> {
+        self.start_displays_with_wake(guard, None)
+    }
+
+    /// Like [`Agent::start_displays`], and with `wake` the system waking from sleep makes the
+    /// displays be looked at again at once, with the waits after a failure forgotten (T-381).
+    pub fn start_displays_with_wake(
+        self: &Arc<Self>,
+        guard: Arc<DisplayGuard>,
+        wake: Option<Arc<dyn WakeEvents>>,
+    ) -> JoinHandle<()> {
         guard.restore_saved();
         *self
             .displays
@@ -33,7 +45,7 @@ impl Agent {
             agent: Arc::downgrade(self),
         }));
         self.refresh_capabilities();
-        tokio::spawn(displays_loop(Arc::downgrade(self)))
+        tokio::spawn(displays_loop(Arc::downgrade(self), wake))
     }
 
     /// The input engine tells where the keyboard and mouse focus is (T-370).
@@ -110,7 +122,20 @@ impl Agent {
     fn reconcile_displays(&self, guard: &DisplayGuard) {
         let me = self.machine();
         let now = self.shows_now();
-        let t = Instant::now();
+        // The runtime's clock, which is the system's one outside tests: on a paused one the
+        // graces pass with the simulated time.
+        let t = tokio::time::Instant::now().into_std();
+        // Connected to the other agent now, or held as such by what the UI shows (smoothed): a
+        // path lost for a moment is not a lost link.
+        let linked = *self.orch.peer_connected().borrow()
+            || matches!(
+                self.peer_status(),
+                PeerStatus::Paired {
+                    connection: Connection::Connected { .. } | Connection::Degraded { .. },
+                    ..
+                }
+            );
+        guard.set_link(linked, t);
         let keys = self.monitors.keys();
         guard.reconcile(me, &now, &keys, t);
         self.rescue_windows(guard, &now, t);
@@ -169,10 +194,29 @@ async fn blocking(agent: &Weak<Agent>, f: fn(&Agent, &DisplayGuard)) -> bool {
     true
 }
 
-async fn displays_loop(agent: Weak<Agent>) {
+/// The turn after the system woke: the waits after a failure are forgotten first.
+fn wake_turn(a: &Agent, guard: &DisplayGuard) {
+    guard.on_wake();
+    a.reconcile_displays(guard);
+}
+
+async fn displays_loop(agent: Weak<Agent>, wake: Option<Arc<dyn WakeEvents>>) {
     let Some(a) = agent.upgrade() else { return };
     let mut views = a.subscribe_monitors();
     let mut desk = a.subscribe_desk();
+    let mut peer = a.subscribe_peer();
+    let mut state = a.subscribe();
+    let woke = Arc::new(tokio::sync::Notify::new());
+    let _wake = wake.and_then(|events| {
+        let n = woke.clone();
+        match events.watch(Arc::new(move || n.notify_one())) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                tracing::warn!("the system waking is not followed: {e}");
+                None
+            }
+        }
+    });
     let rescues = a.display_guard().is_some_and(|g| g.rescues());
     drop(a);
     // Windows that appear, are restored or move get rescued at once, not at the next sweep
@@ -194,6 +238,15 @@ async fn displays_loop(agent: Weak<Agent>) {
             tokio::select! {
                 r = views.changed() => if r.is_err() { return } else { break },
                 r = desk.changed() => if r.is_err() { return } else { break },
+                r = peer.changed() => if r.is_err() { return } else { break },
+                r = state.changed() => if r.is_err() { return } else { break },
+                () = woke.notified() => {
+                    tracing::info!("the system woke: looking at the displays again");
+                    if !blocking(&agent, wake_turn).await {
+                        return;
+                    }
+                    break;
+                }
                 () = tokio::time::sleep_until(next) => break,
                 () = windows.notified() => {
                     if !blocking(&agent, Agent::rescue_turn).await {

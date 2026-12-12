@@ -16,7 +16,7 @@ export const TONE_STYLE: Record<StateTone, { bg: string; fg: string }> = {
 };
 
 /** What a card's button does; the screen wires it to the store. */
-export type StateDo = "pair-peer" | "power-on" | "retry-scene" | "tunnels" | "permission" | "forget-and-pair";
+export type StateDo = "pair-peer" | "retry-scene" | "tunnels" | "permission" | "forget-and-pair";
 
 export interface StateAction {
   label: string;
@@ -145,8 +145,7 @@ export function stateCards(d: DeskView, ctx: StateContext = { gallery: false, fa
           icon: "power",
           stroke: 2.2,
           title: `${peer} is off`,
-          body: `Its card is dimmed and the mouse no longer crosses to it. ${here} can wake it over the network.`,
-          action: { label: "Power on", icon: "power", variant: "pri", does: "power-on", hint: WAKE_HINT },
+          body: "Its card is dimmed and the mouse no longer crosses to it.",
         }
       : null,
     noCable || g

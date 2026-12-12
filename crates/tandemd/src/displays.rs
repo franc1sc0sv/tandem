@@ -39,6 +39,15 @@ pub const WAKE_HOLD: Duration = Duration::from_secs(30);
 pub const RETRY_FIRST: Duration = Duration::from_secs(1);
 pub const RETRY_MAX: Duration = Duration::from_secs(60);
 
+/// The built-in display is tried again at a shorter cap (T-381): a Mac whose screen stays black
+/// after waking is a Mac nobody can use, so it keeps trying every few seconds until it lands.
+pub const BUILTIN_RETRY_MAX: Duration = Duration::from_secs(5);
+
+/// How long there must be no link with the other machine before the built-in display comes on
+/// whatever its mode says (T-381): long enough for a blip not to flash it, short enough that a
+/// Mac that lost the PC shows its own screen at once.
+pub const NO_LINK_GRACE: Duration = Duration::from_secs(2);
+
 /// How often the built-in display is looked at when nothing changed (T-374): the system's
 /// display queries are not free and a window server that is busy should not be asked every second.
 /// A change of mode or of which monitors show this machine is looked at at once.
@@ -71,7 +80,11 @@ impl Retry {
     }
 
     fn next(self, now: Instant) -> Self {
-        let wait = (self.wait * 2).min(RETRY_MAX);
+        self.next_capped(now, RETRY_MAX)
+    }
+
+    fn next_capped(self, now: Instant, max: Duration) -> Self {
+        let wait = (self.wait * 2).min(max);
         Retry {
             at: now + wait,
             wait,
@@ -129,6 +142,11 @@ struct Inner {
     /// The last state the built-in display was set to, and the next try after a failure.
     builtin_set: Option<BuiltinState>,
     builtin_retry: Option<Retry>,
+    /// Since when there is no link with the other machine; `None`: there is one (or nobody has
+    /// said otherwise).
+    unlinked_since: Option<Instant>,
+    /// The last reading of "no link for long enough", to look again when it changes.
+    builtin_no_link: bool,
     /// The ids of the external screens that count for the panel, and since when exactly that set
     /// has been seen without a break. Empty readings and any change restart it (T-379).
     externals_seen: Option<(BTreeSet<u32>, Instant)>,
@@ -591,6 +609,30 @@ impl DisplayGuard {
         Ok(())
     }
 
+    /// Whether there is a link with the other machine now (T-381). Without one for
+    /// [`NO_LINK_GRACE`] the built-in display is on, whatever the mode: nobody else shows this
+    /// machine's screens. The agent says it every turn, from its first one, so a Mac that never
+    /// connected since start-up has its screen too.
+    pub fn set_link(&self, linked: bool, now: Instant) {
+        let mut inner = lock(&self.inner);
+        if linked {
+            inner.unlinked_since = None;
+        } else if inner.unlinked_since.is_none() {
+            inner.unlinked_since = Some(now);
+        }
+    }
+
+    /// The system woke up (T-381): the displays were reconfigured and what failed before may work
+    /// now, so the waits end and the next turn looks at everything again.
+    pub fn on_wake(&self) {
+        let mut inner = lock(&self.inner);
+        inner.builtin_retry = None;
+        inner.builtin_looked = None;
+        inner.builtin_set = None;
+        inner.externals_seen = None;
+        inner.retry.clear();
+    }
+
     /// The built-in display follows `mode` (T-353): off, mirroring the main external display or
     /// on its own while an external display is active; on and on its own when none is. In
     /// `Extended` mode only what this machine changed is undone: macOS's own settings stay.
@@ -606,6 +648,13 @@ impl DisplayGuard {
         // After a failure the system is not even asked until the wait is over.
         if inner.builtin_retry.is_some_and(|r| now < r.at) {
             return;
+        }
+        let no_link = inner
+            .unlinked_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= NO_LINK_GRACE);
+        if no_link != inner.builtin_no_link {
+            inner.builtin_no_link = no_link;
+            inner.builtin_looked = None;
         }
         let held = self.hold_active();
         let seen = (mode, inner.away.clone());
@@ -651,6 +700,9 @@ impl DisplayGuard {
                 BuiltinState::Off => BuiltinState::Own,
                 s => s,
             })
+        } else if no_link {
+            // Nobody else is showing this machine: its own screen is on, in any mode.
+            Some(BuiltinState::Own)
         } else {
             builtin_target(mode, &online, inner.builtin, &inner.away)
         };
@@ -714,7 +766,7 @@ impl DisplayGuard {
                         );
                         Retry::first(now)
                     }
-                    Some(r) => r.next(now),
+                    Some(r) => r.next_capped(now, BUILTIN_RETRY_MAX),
                 });
             }
         }
@@ -1868,8 +1920,135 @@ mod tests {
             g.reconcile_builtin(BuiltinMode::ExternalOnly, t + Duration::from_secs(s));
             s += 1;
         }
-        // Four looks while the externals settle, then tries at 4, 5, 7, 11, 19 and 35 s: ten, not
-        // sixty.
-        assert!(fake.online_calls() <= 11, "{}", fake.online_calls());
+        // Four looks while the externals settle, then tries at 4, 5, 7, 11, 16, 21 s and so on at
+        // the 5 s cap (T-381): about eighteen, not sixty.
+        assert!(fake.online_calls() <= 20, "{}", fake.online_calls());
+    }
+
+    /// T-381: with no link to the other machine the panel is on, whatever the mode says.
+    #[test]
+    fn without_a_link_the_panel_comes_on_in_any_mode_and_goes_back_with_it() {
+        for mode in [BuiltinMode::ExternalOnly, BuiltinMode::Mirror] {
+            let fake = macbook();
+            let g = DisplayGuard::new(fake.clone(), None);
+            g.set_link(true, Instant::now());
+            let t = settle(&g, mode, Instant::now());
+            assert!(
+                !fake.is_on(PANEL) || fake.mirror_of(PANEL).is_some(),
+                "{mode:?}"
+            );
+            // The link goes: a blip shorter than the grace changes nothing...
+            g.set_link(false, t);
+            g.reconcile_builtin(mode, t + NO_LINK_GRACE - Duration::from_millis(1));
+            assert_ne!(
+                fake.builtin_calls().last().map(|c| c.1),
+                Some(BuiltinState::Own)
+            );
+            // ...and past it the panel is on its own, with the externals still there.
+            g.reconcile_builtin(mode, t + NO_LINK_GRACE);
+            assert!(fake.is_on(PANEL), "{mode:?}");
+            assert_eq!(fake.mirror_of(PANEL), None, "{mode:?}");
+            assert_eq!(
+                fake.builtin_calls().last().map(|c| c.1),
+                Some(BuiltinState::Own)
+            );
+            // Linked again: the mode applies once more (the externals settle first).
+            let t = t + NO_LINK_GRACE;
+            g.set_link(true, t);
+            let t = settle(&g, mode, t);
+            assert!(
+                !fake.is_on(PANEL) || fake.mirror_of(PANEL).is_some(),
+                "{mode:?} at {t:?}"
+            );
+        }
+    }
+
+    /// T-381: a Mac that has never seen the other machine since it started shows its panel too,
+    /// even if the first thing the agent knows is that there is no link.
+    #[test]
+    fn a_panel_found_off_comes_on_when_there_was_never_a_link() {
+        let fake = macbook();
+        let g = DisplayGuard::new(fake.clone(), None);
+        // Left off by a previous run (or by hand), then the agent starts without a link.
+        fake.set_builtin(PANEL, BuiltinState::Off).unwrap();
+        let t = Instant::now();
+        g.set_link(false, t);
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t + NO_LINK_GRACE);
+        assert!(fake.is_on(PANEL));
+    }
+
+    /// T-381: after a refused change (1001) or a call that did not answer, the panel is tried
+    /// again at a short interval until it lands.
+    #[test]
+    fn a_refused_panel_is_tried_again_every_few_seconds_until_it_lands() {
+        let fake = macbook();
+        let g = DisplayGuard::new(fake.clone(), None);
+        let t = Instant::now();
+        g.set_link(true, t);
+        let t = settle(&g, BuiltinMode::ExternalOnly, t);
+        assert!(!fake.is_on(PANEL));
+        g.set_link(false, t);
+        fake.fail_next(6);
+        let mut tries = Vec::new();
+        for ms in (0..40_000).step_by(100) {
+            let at = t + NO_LINK_GRACE + Duration::from_millis(ms);
+            let before = fake.online_calls();
+            g.reconcile_builtin(BuiltinMode::ExternalOnly, at);
+            if fake.online_calls() > before {
+                tries.push(ms);
+            }
+            if fake.is_on(PANEL) {
+                break;
+            }
+        }
+        assert!(fake.is_on(PANEL), "never landed: {tries:?}");
+        // 0, then 1, 2, 4, 5, 5 s later: the wait doubles and stops at the cap.
+        assert_eq!(
+            tries,
+            [0, 1000, 3000, 7000, 12000, 17000, 22000],
+            "{tries:?}"
+        );
+    }
+
+    /// T-381: the system waking ends the wait and looks at the panel at once.
+    #[test]
+    fn a_wake_ends_the_wait_after_a_failure() {
+        let fake = macbook();
+        let g = DisplayGuard::new(fake.clone(), None);
+        let t = Instant::now();
+        g.set_link(true, t);
+        let t = settle(&g, BuiltinMode::ExternalOnly, t);
+        g.set_link(false, t);
+        fake.set_failing(true);
+        let t = t + NO_LINK_GRACE;
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t);
+        assert!(!fake.is_on(PANEL));
+        fake.set_failing(false);
+        // The retry is not due, so nothing happens...
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t + Duration::from_millis(100));
+        assert!(!fake.is_on(PANEL));
+        // ...until the system says it woke.
+        g.on_wake();
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t + Duration::from_millis(200));
+        assert!(fake.is_on(PANEL));
+    }
+
+    /// T-381: after waking with no external screen showing the Mac the panel is on, whatever
+    /// the link says and even if the system forgot the state this agent had set.
+    #[test]
+    fn a_wake_with_no_external_screen_for_this_machine_leaves_the_panel_on() {
+        let fake = macbook();
+        let g = DisplayGuard::new(fake.clone(), None);
+        let t = Instant::now();
+        g.set_link(true, t);
+        let t = settle(&g, BuiltinMode::ExternalOnly, t);
+        assert!(!fake.is_on(PANEL));
+        // The monitors were unplugged (or went to the PC) while the Mac slept.
+        fake.unplug(3, true);
+        fake.unplug(HDMI, true);
+        g.on_wake();
+        g.reconcile_builtin(BuiltinMode::ExternalOnly, t + Duration::from_millis(10));
+        assert!(fake.is_on(PANEL));
     }
 }

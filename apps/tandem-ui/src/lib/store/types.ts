@@ -8,7 +8,7 @@ import type { ConnectionUi } from "../connection";
 
 import type { Arrangement, LayoutView } from "../arrangement";
 import type { CrossSample } from "../crossing";
-import type { AdminView, Bindings, BuiltinMode, CableStateJson, Machine, MonitorInput, Notice, Os, PairingView, PeerView, Permission, PowerStateJson, SceneJson, SetupView, ShortcutsView, TxnView, DragStatus } from "../model";
+import type { AdminView, Bindings, BuiltinMode, SceneSharing, CableStateJson, Machine, MonitorInput, Notice, Os, PairingView, PeerView, Permission, PowerStateJson, SceneJson, SetupView, ShortcutsView, TxnView, DragStatus } from "../model";
 import type { PermissionState } from "../permissions";
 import type { UpdateView } from "../updates";
 
@@ -359,6 +359,10 @@ export interface PrefsView {
   dragFiles: boolean;
   /** The keyboard and mouse are shared between the machines (T-380); off, each keeps its own. */
   shareInput: boolean;
+  /** What the active scene says about sharing (T-381); missing: follows the desk. */
+  sceneShare?: SceneSharing;
+  /** The name of the active scene, for the "off because of the scene" notice. */
+  sceneName?: string;
   /** The shared clipboard is on in both machines. */
   clipboard: boolean;
 }
@@ -423,7 +427,7 @@ export type Topic = "machines" | "resources" | "link" | "network" | "tunnels" | 
 export const ALL_TOPICS: Topic[] = ["machines", "resources", "link", "network", "tunnels", "scenes", "monitors"];
 
 /** What a source can or cannot do yet. */
-export type Capability = "scenes" | "modules" | "power" | "measure" | "crossing" | "machine" | "monitors" | "forget" | "cursor" | "lock" | "share";
+export type Capability = "scenes" | "modules" | "refresh" | "measure" | "crossing" | "machine" | "monitors" | "forget" | "cursor" | "lock" | "share";
 
 /** What arrives with the live cursor (T-128): its position or an edge crossing. */
 export type CursorEvent = Extract<Notice, { kind: "cursor" | "crossed" }>;
@@ -477,7 +481,8 @@ export interface Source {
   watchDrag?(onStatus: (s: DragStatus) => void): Promise<() => void>;
   /** The source time if it is not the clock's (the still demo, for deterministic screenshots). */
   now?(): number;
-  setPower(machine: Machine, on: boolean): Promise<ActResult>;
+  /** Cut every path to the other machine, forget what was learned of it and reconnect (T-381). */
+  refreshConnection(): Promise<ActResult>;
   /** Measure the bandwidth of a path (by default, the one carrying the traffic). */
   measureLink(path?: LinkKind): Promise<ActResult>;
   setModule(machine: Machine, module: string, on: boolean): Promise<ActResult>;

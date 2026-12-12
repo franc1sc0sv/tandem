@@ -7,6 +7,7 @@
 </script>
 
 <script lang="ts">
+  import { sharedNow } from "./lib/sharing";
   // Menu bar / tray (`V3-Tray`, 380×600): the two machines, scenes, tunnels and
   // notices, with "Open" and "Quit". "Lock here" is not there until the IPC has the action.
   import { onDestroy, onMount } from "svelte";
@@ -58,8 +59,6 @@
   const hot = $derived(machines.find((m) => (m.resources?.gpu?.percent ?? 0) >= 85));
   const AMBER = "#d9a75a";
   /** Trouble state (`V3-States`) in one line: the tray mockup only draws the VRAM notice. */
-  const peer = $derived<Machine>(desk.here === "a" ? "b" : "a");
-  const canWake = $derived(desk.trouble === "peer-off" && store.can("power"));
   /** Monitors that show neither machine (T-349): one line each, "34" · Mac cable unplugged". */
   const dark = $derived(desk.monitors.flatMap((m) => {
     const text = isDim(m.link) ? linkText(m.link, (x) => name(x)) : null;
@@ -114,7 +113,6 @@
   {#if desk.trouble !== "none"}
     <div class="warn" role="status">
       <Icon name="warn" size={16} stroke={2} /><span class="fill">{desk.troubleText}</span>
-      {#if canWake}<button type="button" class="lnk on" onclick={() => store.setPower(peer, true)}>Power on</button>{/if}
     </div>
   {:else if hot?.resources?.gpu}
     <div class="warn"><Icon name="warn" size={16} stroke={2} />{hot.name} with {hot.resources.gpuLabel} at {hot.resources.gpu.percent} %</div>
@@ -123,8 +121,9 @@
   <span class="fill"></span>
   <div class="foot">
     <button type="button" class="lnk on" onclick={() => actions.showMain()}><Icon name="window" size={15} />Open</button>
+    <button type="button" class="lnk" disabled={!store.can("refresh")} title="Cut the paths to the other machine and look for it again" onclick={() => store.refreshConnection()}><Icon name="refresh" size={15} />Refresh</button>
     <span class="fill"></span>
-    <span class="sharing"><span class="mut ss">Share</span><Switch checked={desk.prefs.shareInput} label="Share keyboard and mouse" disabled={!store.can("share")} onchange={(on) => store.setShareInput(on)} /></span>
+    <span class="sharing"><span class="mut ss">Share</span><Switch checked={sharedNow(desk.prefs)} label="Share keyboard and mouse" disabled={!store.can("share") || desk.prefs.sceneShare !== undefined} onchange={(on) => store.setShareInput(on)} /></span>
     <button type="button" class="lnk" aria-label="Leave" title="Leave" onclick={() => actions.quit()}><Icon name="power" size={15} stroke={2} /></button>
   </div>
 </div>

@@ -289,6 +289,7 @@ impl LinkWriter {
 
 struct Following {
     key: PublicKey,
+    settled: Arc<Settled>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -498,6 +499,7 @@ impl Network {
             desk_follow: follow_desk(&agent),
         });
         agent.set_pairing(Arc::new(Pairer(Arc::downgrade(&shared))));
+        agent.set_link_refresh(Arc::new(Pairer(Arc::downgrade(&shared))));
         match paired {
             Some(peer) => shared.follow(peer, Settled::from_disk()),
             None => {
@@ -564,6 +566,10 @@ impl Shared {
     /// First, this machine's side is set to what the two keys say (DECISIONS A1).
     /// `settled` says when a rejection from the other agent means it forgot this one.
     fn follow(self: &Arc<Self>, peer: TrustedPeer, settled: Settled) {
+        self.follow_with(peer, Arc::new(settled));
+    }
+
+    fn follow_with(self: &Arc<Self>, peer: TrustedPeer, settled: Arc<Settled>) {
         let _enter = self.enter();
         let TrustedPeer { public_key, name } = peer;
         tracing::info!(peer = %name, key = %public_key.to_hex(), "peer paired");
@@ -611,7 +617,7 @@ impl Shared {
                     conns: self.conns.clone(),
                     key: public_key,
                     dial: self.opts.dial,
-                    settled: Arc::new(settled),
+                    settled: settled.clone(),
                 },
                 name,
                 discovery,
@@ -637,6 +643,7 @@ impl Shared {
         .collect();
         *following = Some(Following {
             key: public_key,
+            settled,
             tasks,
         });
     }
@@ -661,6 +668,42 @@ impl Shared {
                 None
             }
         }
+    }
+
+    /// Refreshes the connection (T-381): every connection with the peer is closed and the
+    /// following starts over (a new link manager, new discovery), so no address, path or
+    /// discovery state of before is kept. Trust, the pairing and the configuration are untouched,
+    /// and nothing is asked of the other agent: if it does not answer, this side is clean anyway.
+    fn refresh(self: &Arc<Self>) -> Result<(), String> {
+        let _enter = self.enter();
+        let (key, settled) = {
+            let following = lock(&self.peer);
+            let f = following.as_ref().ok_or(NOT_PAIRED)?;
+            // First the old tasks stop, so none dials again while the connections are cut.
+            for t in &f.tasks {
+                t.abort();
+            }
+            (f.key, f.settled.clone())
+        };
+        let peer = {
+            let trust = self.trust.read().unwrap_or_else(|e| e.into_inner());
+            trust
+                .verify(&key)
+                .map(|p| TrustedPeer {
+                    public_key: key,
+                    name: p.name.clone(),
+                })
+                .map_err(|_| NOT_PAIRED)?
+        };
+        // The link goes to `None` before the connections close: whoever holds a session over it
+        // (the input engine) sees it gone, and `supervise` does not get to release the peer when
+        // aborted.
+        self.active.reset();
+        self.agent.orchestrator().clear_peer();
+        self.conns.close_from(&key);
+        self.follow_with(peer, settled);
+        tracing::info!(key = %key.to_hex(), "connection refreshed");
+        Ok(())
     }
 
     /// Forgets the peer: removes it from trust, stops looking for it and cuts its
@@ -789,6 +832,25 @@ struct Pairer(Weak<Shared>);
 impl Pairer {
     fn shared(&self) -> Result<Arc<Shared>, String> {
         self.0.upgrade().ok_or_else(|| NO_NETWORK.to_owned())
+    }
+}
+
+impl std::fmt::Debug for Pairer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pairer")
+    }
+}
+
+impl crate::agent::LinkRefresh for Pairer {
+    fn ready(&self) -> Result<(), String> {
+        self.shared()?
+            .paired_name()
+            .map(|_| ())
+            .ok_or_else(|| NOT_PAIRED.to_owned())
+    }
+
+    fn refresh(&self) -> Result<(), String> {
+        self.shared()?.refresh()
     }
 }
 

@@ -7,9 +7,9 @@
   import { cursorPoint, flowSeconds, RateMeter, sceneOf, type Point } from "../lib/desk";
   import { isDim, linkText, shortMonitor } from "../lib/monitors";
   import { linkFigures } from "../lib/network";
-  import Button from "../ui/Button.svelte";
   import type { Machine } from "../lib/model";
   import { LINK_NAME } from "../lib/machines";
+  import { sharedNow, stoppedByScene } from "../lib/sharing";
   import PageHeader from "../shell/PageHeader.svelte";
   import Bar from "../ui/Bar.svelte";
   import Card from "../ui/Card.svelte";
@@ -115,25 +115,14 @@
     void store.forgetAndPair();
   }
 
-  // Power of the other machine (transaction: the agent reports each step).
-  const peer = $derived(list.find((m) => !m.here) ?? null);
-  const showPower = $derived(peer !== null && store.can("power") && peer.power !== "lost");
-  let pending = $state<"on" | "off" | null>(null);
-  async function power(on: boolean) {
-    if (!peer || pending) return;
-    pending = on ? "on" : "off";
-    try {
-      await store.setPower(peer.id, on);
-    } finally {
-      pending = null;
-    }
-  }
+  const shared = $derived(sharedNow(desk.prefs));
 </script>
 
 <div class="page">
   <PageHeader title="Desk">
     {#snippet actions()}
       {#if desk.locked}<Chip tone="warn" icon="lock">Cursor locked here</Chip>{/if}
+      {#if stoppedByScene(desk.prefs)}<Chip tone="warn" icon="lock">Sharing off: scene “{desk.prefs.sceneName}”</Chip>{/if}
     {/snippet}
   </PageHeader>
 
@@ -162,16 +151,6 @@
           <div class="spark"><Sparkline values={r.history} color={m.color} /></div>
         {/if}
       </Card>
-      {#if showPower && peer && m.id === peer.id}
-        <!-- Outside the card's link (a button inside an <a> is not valid), on top of its header. -->
-        <div class="pwr" role="group" aria-label="Power of {peer.name}">
-          {#if peer.power === "on"}
-            <Button icon="power" variant="ghost" size="sm" iconOnly label={pending === "off" ? "Powering off…" : "Power off"} disabled={pending !== null} onclick={() => power(false)} />
-          {:else}
-            <Button icon="power" variant="ghost" size="sm" iconOnly label={pending === "on" || peer.power === "booting" ? "Powering on…" : "Power on"} disabled={pending !== null || peer.power === "booting"} onclick={() => power(true)} />
-          {/if}
-        </div>
-      {/if}
       </div>
     {/each}
   </section>
@@ -188,14 +167,15 @@
       </svg>
       <span class="node"><span class="nt">{b.name}</span><span class="ndot" style="background:{b.color}"></span></span>
       <span class="sep"></span>
+      <button type="button" class="refresh" title="Cut the paths and look for the other machine again" disabled={!store.can("refresh")} onclick={(e) => { e.preventDefault(); e.stopPropagation(); void store.refreshConnection(); }}><Icon name="refresh" size={14} />Refresh</button>
       <span class="stats" title={figures.title || undefined}>
         <span class="stat w130">
           <span class="st"><Icon name={link.kind === "wifi" ? "wifi" : "bolt"} size={13} color={a.color} />{linkName}</span>
           <span class="mono mut ss">{figures.rate}</span>
         </span>
         <span class="stat w110">
-          <span class="st">Input<span class="fill"></span><span class="sw"><Switch checked={desk.prefs.shareInput} label="Share keyboard and mouse" disabled={!store.can("share")} onchange={(on) => store.setShareInput(on)} /></span></span>
-          <span class="mono mut ss">{desk.prefs.shareInput ? figures.input : "not shared"}</span>
+          <span class="st">Input<span class="fill"></span><span class="sw"><Switch checked={shared} label="Share keyboard and mouse" disabled={!store.can("share") || desk.prefs.sceneShare !== undefined} onchange={(on) => store.setShareInput(on)} /></span></span>
+          <span class="mono mut ss">{shared ? figures.input : stoppedByScene(desk.prefs) ? "off: scene" : "not shared"}</span>
         </span>
       </span>
     </Card>
@@ -203,7 +183,7 @@
 
   <section class="bottom">
     <Card delay={0.2} class="desks">
-      <div class="ch"><h2 class="h3">Live desktops</h2><span class="fill"></span>{#each monitorStates.filter((x) => x.dim) as x (x.id)}<span class="mstate" role="status"><Icon name="power" size={13} stroke={2} />{x.size} · {x.text}</span>{/each}<a href="#/arrangement" class="ib" aria-label="Edit arrangement" title="Edit arrangement"><Icon name="edit" /></a></div>
+      <div class="ch"><h2 class="h3">Live desktops</h2><span class="fill"></span>{#if stoppedByScene(desk.prefs)}<span class="mstate" role="status"><Icon name="lock" size={13} stroke={2} />Keyboard and mouse not shared · scene “{desk.prefs.sceneName}”</span>{/if}{#each monitorStates.filter((x) => x.dim) as x (x.id)}<span class="mstate" role="status"><Icon name="power" size={13} stroke={2} />{x.size} · {x.text}</span>{/each}<a href="#/arrangement" class="ib" aria-label="Edit arrangement" title="Edit arrangement"><Icon name="edit" /></a></div>
       <div class="canvas">
         {#if scene && a && b}
           <div role="img" aria-label="To scale: {scene.desks.map((k) => k.label).join(' and ')}. The cursor moves between the two.{spokenStates}" class="scale" style="aspect-ratio:{scene.aspect}">
@@ -668,9 +648,20 @@
     position: relative;
     display: grid;
   }
-  .pwr {
-    position: absolute;
-    top: 6px;
-    right: 38px;
+  .refresh {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: none;
+    border: 1px solid #2c2e35;
+    border-radius: 8px;
+    color: #c9cbd2;
+    padding: 4px 10px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .refresh:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
 </style>
