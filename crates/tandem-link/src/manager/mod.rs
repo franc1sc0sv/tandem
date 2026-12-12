@@ -82,6 +82,12 @@ pub struct HealthConfig {
     /// to hundreds of milliseconds every few minutes (the Mac's radio). A backup late past
     /// [`HealthConfig::misses_to_drop`] windows is already not moved to.
     pub backup_patience: Duration,
+    /// How long the *active* link's ping waits for its Pong before the link is suspect and
+    /// input can move to another one (T-382). Longer than the two windows that used to decide
+    /// it (400 ms): in the field 85 % of the late Pongs of the active link came back in under
+    /// a second, and each one moved input to the other link and back. Never less than
+    /// [`HealthConfig::misses_to_drop`] windows.
+    pub active_patience: Duration,
     /// How long a link goes without any answer before it is dead: only then is its
     /// connection closed and dialled again (T-365). Like a heartbeat timeout, seconds and
     /// not windows: a stall of the peer, of the network or of this agent shorter than this
@@ -99,6 +105,7 @@ impl Default for HealthConfig {
             connect_timeout: Duration::from_secs(1),
             settle: Duration::from_secs(3),
             backup_patience: Duration::from_secs(2),
+            active_patience: Duration::from_millis(800),
             dead_after: Duration::from_secs(10),
         }
     }
@@ -108,7 +115,12 @@ impl HealthConfig {
     /// The longest a cut on the active link can go unnoticed: from its last answer
     /// to the next ping, plus every window that ping waits for its Pong.
     pub fn worst_detection(&self) -> Duration {
-        self.active_ping_interval + self.drop_after()
+        self.active_ping_interval + self.active_suspect_after()
+    }
+
+    /// How long the active link's ping waits before the link is suspect.
+    fn active_suspect_after(&self) -> Duration {
+        self.active_patience.max(self.drop_after())
     }
 
     /// How long a ping waits for its Pong before the link is suspect.
@@ -633,7 +645,7 @@ async fn probe_once<P: Prober>(
                         }
                     }
                     let suspect_after = if active {
-                        config.drop_after()
+                        config.active_suspect_after()
                     } else {
                         config.backup_suspect_after()
                     };

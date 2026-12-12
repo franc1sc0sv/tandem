@@ -19,8 +19,9 @@ use tokio::sync::mpsc;
 
 const LOOPBACK: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// DESIGN §6 and ACCEPTANCE F6: input moves to the next path in under 1 s (T-310).
-const MAX_SWITCH: Duration = Duration::from_secs(1);
+/// DESIGN §6 and ACCEPTANCE F6: a silent cut is noticed in at most 1 s (T-310, relaxed by T-382:
+/// 200 ms ping + 800 ms patience); 100 ms of scheduling margin for the CI runners.
+const MAX_SWITCH: Duration = Duration::from_millis(1100);
 
 struct Only(PublicKey);
 

@@ -37,7 +37,7 @@ use crate::geometry::{Layout, Screen};
 /// Why a session ended.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionEnd {
-    #[error("stopped: the link changed")]
+    #[error("stopped on purpose (role change, sharing off or the agent quitting), not a lost link")]
     Stopped,
     #[error("the other side stopped giving signs of life")]
     Silent,
