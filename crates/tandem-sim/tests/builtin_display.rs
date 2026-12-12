@@ -56,9 +56,13 @@ async fn the_mode_chosen_on_either_machine_is_applied_by_the_mac() {
         ])
         .with_builtin(PANEL),
     );
-    drop(d.agent(Machine::A).start_displays(Arc::new(
-        DisplayGuard::new(mac.clone(), None).with_builtin_tick(Duration::ZERO),
-    )));
+    drop(
+        d.agent(Machine::A).start_displays(Arc::new(
+            DisplayGuard::new(mac.clone(), None)
+                .with_builtin_tick(Duration::ZERO)
+                .with_off_settle(Duration::ZERO),
+        )),
+    );
 
     // The default: external only.
     panel_until(&mac, |m| !m.is_on(PANEL)).await;
