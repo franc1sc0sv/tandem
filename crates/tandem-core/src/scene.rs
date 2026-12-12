@@ -57,6 +57,44 @@ pub struct Scene {
     /// a machine without a mode here keeps the desk's (`[builtin_display]`).
     #[serde(default)]
     pub builtin_display: BuiltinDisplays,
+    /// Whether the keyboard and mouse are shared while this scene is the active one (T-381):
+    /// by default what the desk says (`[prefs] share_input`, T-380).
+    #[serde(default)]
+    pub input_sharing: SceneSharing,
+}
+
+/// What a scene says about sharing the keyboard and mouse (T-381).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, PartialOrd, Ord,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SceneSharing {
+    /// The desk's switch decides.
+    #[default]
+    Desk,
+    /// Shared, even if the desk's switch is off.
+    Share,
+    /// Not shared, even if the desk's switch is on: the effective state is off for both machines.
+    Stop,
+}
+
+impl SceneSharing {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SceneSharing::Desk => "desk",
+            SceneSharing::Share => "share",
+            SceneSharing::Stop => "stop",
+        }
+    }
+
+    /// The effective state, given the desk's switch.
+    pub fn resolve(self, desk_switch: bool) -> bool {
+        match self {
+            SceneSharing::Desk => desk_switch,
+            SceneSharing::Share => true,
+            SceneSharing::Stop => false,
+        }
+    }
 }
 
 fn default_icon() -> String {
@@ -76,6 +114,7 @@ impl Scene {
             both_on: false,
             shortcut: Vec::new(),
             builtin_display: BuiltinDisplays::default(),
+            input_sharing: SceneSharing::Desk,
         }
     }
 
@@ -522,6 +561,41 @@ mod tests {
             ..Default::default()
         });
         assert!(!migrate_work_layout(&mut d));
+    }
+
+    #[test]
+    fn the_scene_decides_whether_input_is_shared_or_leaves_it_to_the_desk() {
+        use crate::SceneSharing;
+        let mut d = Desk::default();
+        let mut stop = Scene::new("only-pc", "Only PC");
+        stop.input_sharing = SceneSharing::Stop;
+        let mut share = Scene::new("both", "Both");
+        share.input_sharing = SceneSharing::Share;
+        d.scenes = vec![stop, share, Scene::new("plain", "Plain")];
+        // The desk's switch on: only "stop" turns it off.
+        assert!(d.sharing_input(None));
+        assert!(!d.sharing_input(Some("only-pc")));
+        assert!(d.sharing_input(Some("both")));
+        assert!(d.sharing_input(Some("plain")));
+        assert!(d.sharing_input(Some("gone")));
+        // The desk's switch off: "share" wins over it, the others follow it.
+        d.prefs.share_input = false;
+        assert!(!d.sharing_input(None));
+        assert!(d.sharing_input(Some("both")));
+        assert!(!d.sharing_input(Some("plain")));
+    }
+
+    #[test]
+    fn a_scene_without_the_sharing_field_follows_the_desk() {
+        use crate::SceneSharing;
+        let s: Scene = toml::from_str("id = \"x\"\nname = \"X\"").unwrap();
+        assert_eq!(s.input_sharing, SceneSharing::Desk);
+        let s: Scene =
+            toml::from_str("id = \"x\"\nname = \"X\"\ninput_sharing = \"stop\"").unwrap();
+        assert_eq!(s.input_sharing, SceneSharing::Stop);
+        assert!(
+            toml::from_str::<Scene>("id = \"x\"\nname = \"X\"\ninput_sharing = \"x\"").is_err()
+        );
     }
 
     #[test]

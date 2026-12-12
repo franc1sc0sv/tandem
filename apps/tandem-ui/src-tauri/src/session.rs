@@ -843,11 +843,6 @@ fn share_by_default() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
-    /// Power on or off `machine` (the other one, in the scene).
-    SetPower {
-        machine: Machine,
-        on: bool,
-    },
     StartPairing,
     ConfirmPairing,
     CancelPairing,
@@ -866,6 +861,9 @@ pub enum Action {
     /// "Ask again" for Local Network (T-344): the agent tries the local network at once, which
     /// brings up macOS' alert if it never asked.
     CheckLocalNetwork,
+    /// "Refresh connection" (T-381): cut every path, forget what was learned of the other machine
+    /// and look for it again, without unpairing.
+    RefreshConnection,
     /// "Lock here" (T-129): locks or releases the cursor on this machine.
     LockHere {
         on: bool,
@@ -1035,7 +1033,6 @@ fn module_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ModuleId, D::Erro
 impl From<Action> for UiCommand {
     fn from(a: Action) -> Self {
         match a {
-            Action::SetPower { machine, on } => UiCommand::SetPower { machine, on },
             Action::StartPairing => UiCommand::StartPairing,
             Action::ConfirmPairing => UiCommand::ConfirmPairing,
             Action::CancelPairing => UiCommand::CancelPairing,
@@ -1046,6 +1043,7 @@ impl From<Action> for UiCommand {
             Action::PingPeer => UiCommand::PingPeer,
             Action::RequestPermissions => UiCommand::RequestPermissions,
             Action::CheckLocalNetwork => UiCommand::CheckLocalNetwork,
+            Action::RefreshConnection => UiCommand::RefreshConnection,
             Action::LockHere { on } => UiCommand::LockHere { on },
             Action::SetDeskName { name } => UiCommand::EditDesk {
                 patch: DeskPatch::Name(name),
@@ -2279,48 +2277,14 @@ mac = "aa:bb:cc:dd:ee:ff"
     }
 
     #[tokio::test]
-    async fn a_power_change_reports_each_step() {
+    async fn a_refresh_without_a_paired_peer_is_rejected_with_the_reason() {
         let dir = tempfile::tempdir().unwrap();
         let a = agent_in(dir.path());
         let slot = Arc::new(Mutex::new(Some(a.connector.clone())));
         let (handle, rec) = session(&slot);
         rec.until(|s, _| connected(s)).await;
-
-        let r = handle
-            .act(Action::SetPower {
-                machine: Machine::B,
-                on: true,
-            })
-            .await;
-        let ActionResult::Accepted { txn } = r else {
-            panic!("Accepted was expected: {r:?}");
-        };
-        // Without backends, the agent tries and fails: the window sees each step.
-        rec.until(|_, n| {
-            n.iter().any(
-                |n| matches!(n, Notice::Txn { event: TxnView::Failed { txn: t, .. } } if *t == txn),
-            )
-        })
-        .await;
-        let notices = rec.notices.lock().unwrap().clone();
-        let Notice::Txn {
-            event: TxnView::Started { steps, .. },
-        } = &notices[0]
-        else {
-            panic!("Started was expected: {notices:?}");
-        };
-        assert_eq!(
-            steps.first(),
-            Some(&Step::PowerOn {
-                machine: Machine::B
-            })
-        );
-        assert!(notices.iter().any(|n| matches!(
-            n,
-            Notice::Txn {
-                event: TxnView::StepFailed { index: 0, .. }
-            }
-        )));
+        let r = handle.act(Action::RefreshConnection).await;
+        assert!(matches!(r, ActionResult::Rejected { .. }), "{r:?}");
     }
 
     #[tokio::test]
@@ -2353,12 +2317,7 @@ mac = "aa:bb:cc:dd:ee:ff"
         assert!(reason.contains("is not running"), "{reason}");
 
         // Requests are answered without hanging.
-        let r = handle
-            .act(Action::SetPower {
-                machine: Machine::B,
-                on: true,
-            })
-            .await;
+        let r = handle.act(Action::PingPeer).await;
         assert!(matches!(r, ActionResult::Unavailable { .. }), "{r:?}");
 
         // The agent starts: the next attempt finds it.
@@ -2670,12 +2629,7 @@ mac = "aa:bb:cc:dd:ee:ff"
             }
         );
         assert_eq!(
-            handle
-                .act(Action::SetPower {
-                    machine: Machine::B,
-                    on: true
-                })
-                .await,
+            handle.act(Action::PingPeer).await,
             ActionResult::Unavailable {
                 reason: "no HOME".into()
             }
@@ -3017,11 +2971,15 @@ mac = "aa:bb:cc:dd:ee:ff"
         let read =
             |v: serde_json::Value| UiCommand::from(serde_json::from_value::<Action>(v).unwrap());
         assert_eq!(
-            read(serde_json::json!({ "kind": "set_power", "machine": "b", "on": false })),
-            UiCommand::SetPower {
-                machine: Machine::B,
-                on: false
-            }
+            read(serde_json::json!({ "kind": "refresh_connection" })),
+            UiCommand::RefreshConnection
+        );
+        // The machines are no longer turned on or off from the window.
+        assert!(
+            serde_json::from_value::<Action>(
+                serde_json::json!({ "kind": "set_power", "machine": "b", "on": false })
+            )
+            .is_err()
         );
         assert_eq!(
             read(serde_json::json!({ "kind": "key_probe", "on": true })),

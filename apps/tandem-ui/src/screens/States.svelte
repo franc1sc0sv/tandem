@@ -11,7 +11,6 @@
   // Forgetting the pair asks first, as on the Desk (T-345).
   let confirmOffer = $state(false);
   const cards = $derived(stateCards(desk, { gallery: store.demo, failedScene: store.failedScene, confirmOffer, example: store.demo && new URLSearchParams(location.search).has("states") }));
-  const peer = $derived(desk.here === "a" ? "b" : "a");
 
   function run(does: StateDo, sceneId?: string) {
     if (does === "pair-peer") store.openWizard(WIZARD_PAIR);
@@ -22,7 +21,6 @@
         void store.forgetAndPair();
       }
     }
-    else if (does === "power-on") void store.setPower(peer, true);
     else if (does === "tunnels") store.go({ screen: "tunnels" });
     else if (does === "permission") void store.openPermission("input_monitoring");
     else if (sceneId) void store.applyScene(sceneId);

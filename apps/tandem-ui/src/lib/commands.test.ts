@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import { buildCommands, filterCommands, flatten, move, normalize, shortName, type CommandContext } from "./commands";
 import { demoDesk } from "./store/demo";
@@ -9,7 +9,7 @@ function ctx(can = true): CommandContext & { calls: string[] } {
     calls,
     go: (r) => calls.push(`go:${r.screen === "machine" ? `machine/${r.machine}` : r.screen}`),
     applyScene: async (id) => (calls.push(`scene:${id}`), { ok: true }),
-    setPower: async (m, on) => (calls.push(`power:${m}:${on}`), { ok: true }),
+    refreshConnection: async () => (calls.push("refresh"), { ok: true }),
     measureLink: async () => (calls.push("measure"), { ok: true }),
     lockHere: async (on) => (calls.push(`lock:${on}`), { ok: true }),
     setShareInput: async (on) => (calls.push(`share:${on}`), { ok: true }),
@@ -26,7 +26,8 @@ describe("commands", () => {
     expect(groups.map((g) => g.name)).toEqual(["Scenes", "Machines", "Tunnels", "Go to", "Actions"]);
     const titles = flatten(groups).map((c) => c.title);
     expect(titles.slice(0, 4)).toEqual(["Apply “Work”", "Apply “MacBook only”", "Apply “Game”", "New scene…"]);
-    expect(titles).toContain("Power off PC-Desktop");
+    expect(titles).toContain("Refresh connection");
+    expect(titles).not.toContain("Power off PC-Desktop");
     expect(titles).toContain("Change the other machine…");
     expect(titles).toContain("Measure the link");
     expect(titles).toContain("Open setup");
@@ -56,7 +57,7 @@ describe("commands", () => {
     const ids = buildCommands(desk, ctx(false), true).map((c) => c.id);
     expect(ids.some((i) => i.startsWith("scene:"))).toBe(false);
     expect(ids).not.toContain("link:measure");
-    expect(ids.some((i) => i.startsWith("power:"))).toBe(false);
+    expect(ids).not.toContain("link:refresh");
     expect(ids).toContain("go:network");
   });
 
@@ -68,7 +69,7 @@ describe("commands", () => {
   it("names and colors of each machine with two Windows (D2)", () => {
     const ww = demoDesk({ pair: "win-win", here: "b", trouble: "none", still: true });
     const cmds = buildCommands(ww, ctx(), false);
-    expect(cmds.find((c) => c.id === "power:a")?.title).toBe("Power off PC-Desktop");
+    expect(cmds.some((c) => c.id.startsWith("power:"))).toBe(false);
     expect(cmds.find((c) => c.id === "go:machine:b")).toMatchObject({ title: "PC-Workshop", color: "#6cc59a" });
   });
 });
@@ -123,7 +124,7 @@ describe("run", () => {
     const cmdsLocked = buildCommands({ ...desk, locked: true }, c, true);
     const run = (id: string) => cmds.find((x) => x.id === id)?.run();
     await run("scene:game");
-    await run("power:b");
+    await run("link:refresh");
     await run("link:measure");
     await run("lock:on");
     await cmdsLocked.find((x) => x.id === "lock:off")?.run();
@@ -131,16 +132,13 @@ describe("run", () => {
     run("go:machine:a");
     run("pair:change");
     run("tunnel:t97");
-    expect(c.calls).toEqual(["scene:game", "power:b:false", "measure", "lock:true", "lock:false", "wizard", "go:machine/a", "wizard:1", "go:tunnels"]);
+    expect(c.calls).toEqual(["scene:game", "refresh", "measure", "lock:true", "lock:false", "wizard", "go:machine/a", "wizard:1", "go:tunnels"]);
   });
 
-  it("with the other one off it offers to power it on", () => {
+  it("there is no command to turn a machine on or off, only to refresh the connection", () => {
     const off = demoDesk({ pair: "mac-win", here: "a", trouble: "peer-off", still: true });
-    const spy = vi.fn(async () => ({ ok: true as const }));
-    const cmds = buildCommands(off, { ...ctx(), setPower: spy }, true);
-    const power = cmds.find((x) => x.id === "power:b");
-    expect(power).toMatchObject({ title: "Power on PC-Desktop", detail: "off" });
-    void power?.run();
-    expect(spy).toHaveBeenCalledWith("b", true);
+    const cmds = buildCommands(off, ctx(), true);
+    expect(cmds.some((x) => x.id.startsWith("power:"))).toBe(false);
+    expect(cmds.find((x) => x.id === "link:refresh")).toMatchObject({ title: "Refresh connection" });
   });
 });

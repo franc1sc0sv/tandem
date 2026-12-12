@@ -87,15 +87,10 @@ describe("store", () => {
     expect(store.toasts).toEqual([]);
   });
 
-  it("power on, power off, measure and modules in the demo", async () => {
+  it("refresh, measure and modules in the demo", async () => {
     const store = new Store(new DemoSource(demoOptions("demo&still")));
     await store.start();
-    await store.setPower("b", false);
-    expect(store.desk.machines.b?.power).toBe("off");
-    expect(store.desk.machines.b?.resources).toBeNull();
-    await store.setPower("b", true);
-    expect(store.desk.machines.b?.power).toBe("on");
-    expect((await store.setPower("a", false)).ok).toBe(false);
+    expect((await store.refreshConnection()).ok).toBe(true);
     expect((await store.measureLink()).ok).toBe(true);
     await store.setModule("b", "clipboard", false);
     expect(store.desk.machines.b?.modules.find((m) => m.id === "clipboard")?.state).toBe("off");
@@ -772,9 +767,9 @@ describe("real source", () => {
     act.mockResolvedValueOnce({ kind: "done" } as never);
     expect(await src.setModule("b", "clipboard", false)).toEqual({ ok: true });
     expect(act).toHaveBeenLastCalledWith({ kind: "set_module", machine: "b", module: "clipboard", on: false });
-    act.mockResolvedValueOnce({ kind: "accepted", txn: 1 } as never);
-    expect(await src.setPower("a", false)).toEqual({ ok: true });
-    expect(act).toHaveBeenLastCalledWith({ kind: "set_power", machine: "a", on: false });
+    act.mockResolvedValueOnce({ kind: "done" } as never);
+    expect((await src.refreshConnection()).ok).toBe(true);
+    expect(act).toHaveBeenLastCalledWith({ kind: "refresh_connection" });
     src.watch(["link"]);
     expect(src.currentTopics).toEqual(["link"]);
   });

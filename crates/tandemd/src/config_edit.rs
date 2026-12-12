@@ -326,6 +326,9 @@ fn write_scenes(doc: &mut DocumentMut, scenes_of: &[tandem_core::Scene]) {
             }
             t.insert("builtin_display", Item::Value(Value::InlineTable(b)));
         }
+        if s.input_sharing != Default::default() {
+            t.insert("input_sharing", toml_edit::value(s.input_sharing.as_str()));
+        }
         if !s.shortcut.is_empty() {
             let keys: toml_edit::Array = s.shortcut.iter().map(String::as_str).collect();
             t.insert("shortcut", Item::Value(Value::Array(keys)));
@@ -846,6 +849,32 @@ scale = 2.0
         assert!(!cfg.desk.prefs.share_input);
         let out = with_keyboard(&text, Machine::B).unwrap();
         assert!(!AgentConfig::from_toml(&out).unwrap().desk.prefs.share_input);
+    }
+
+    /// T-381: a scene's sharing survives a write and a read; one that follows the desk writes
+    /// nothing, and a file without the key reads as following the desk.
+    #[test]
+    fn a_scenes_sharing_is_saved_in_the_file() {
+        let text = format!(
+            "{PC}\n[[scenes]]\nid = \"only-pc\"\nname = \"Only PC\"\ninput_sharing = \"stop\"\n\
+             [[scenes]]\nid = \"plain\"\nname = \"Plain\"\n"
+        );
+        let cfg = AgentConfig::from_toml(&text).unwrap();
+        assert_eq!(
+            cfg.desk.scenes[0].input_sharing,
+            tandem_core::SceneSharing::Stop
+        );
+        assert_eq!(
+            cfg.desk.scenes[1].input_sharing,
+            tandem_core::SceneSharing::Desk
+        );
+        let out = with_keyboard(&text, Machine::B).unwrap();
+        let back = AgentConfig::from_toml(&out).unwrap();
+        assert_eq!(
+            back.desk.scenes[0].input_sharing,
+            tandem_core::SceneSharing::Stop
+        );
+        assert_eq!(out.matches("input_sharing").count(), 1, "{out}");
     }
 
     #[test]

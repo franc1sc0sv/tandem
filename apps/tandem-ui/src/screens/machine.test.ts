@@ -57,26 +57,20 @@ describe("Wake-on-LAN en el demo (T-171)", () => {
   const save = () => screen.getByRole("button", { name: "Save" });
 
   it("saving a valid MAC shows it and leaves Save disabled", async () => {
-    const { store } = await mount();
-    await userEvent.click(screen.getByRole("button", { name: "Power off" }));
-    await vi.waitFor(() => expect(store.desk.machines.b?.power).toBe("off"));
+    await mount();
     await userEvent.clear(mac());
     await userEvent.type(mac(), "aa:bb:cc:dd:ee:01");
     await userEvent.click(save());
     await tick();
     expect(mac()).toHaveValue("aa:bb:cc:dd:ee:01");
     expect(save()).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Power on" })).toBeEnabled();
   });
 
-  it("deleting the MAC leaves the field empty, without Power on and with the notice", async () => {
-    const { store } = await mount();
-    await userEvent.click(screen.getByRole("button", { name: "Power off" }));
-    await vi.waitFor(() => expect(store.desk.machines.b?.power).toBe("off"));
+  it("deleting the MAC leaves the field empty and shows the notice", async () => {
+    await mount();
     await userEvent.click(screen.getByRole("button", { name: "Clear MAC" }));
     await tick();
     expect(mac()).toHaveValue("");
-    expect(screen.getByRole("button", { name: "Power on" })).toBeDisabled();
     expect(screen.getByText(/MAC is missing/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Clear MAC" })).toBeNull();
   });
@@ -193,15 +187,10 @@ describe("V3-Machine (the other machine)", () => {
     expect(btn).toHaveAttribute("aria-busy", "false");
   });
 
-  it("Power off turns the other machine off and Power on remains", async () => {
-    const { store } = await mount();
-    await userEvent.click(screen.getByRole("button", { name: "Power off" }));
-    await vi.waitFor(() => expect(store.desk.machines.b?.power).toBe("off"));
-    expect(screen.getByText("Windows 11 · off")).toBeInTheDocument();
-    expect(screen.queryByText("64 %")).toBeNull();
-    expect(screen.getByRole("button", { name: "Scan again" })).toBeDisabled();
-    await userEvent.click(screen.getByRole("button", { name: "Power on" }));
-    await vi.waitFor(() => expect(store.desk.machines.b?.power).toBe("on"));
+  it("the other machine has no power buttons", async () => {
+    await mount();
+    expect(screen.queryByRole("button", { name: "Power off" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Power on" })).toBeNull();
   });
 });
 
@@ -374,8 +363,6 @@ describe("against the agent (IPC)", () => {
     await userEvent.click(screen.getByRole("button", { name: /Workshop/ }));
     await userEvent.type(screen.getByRole("textbox", { name: "Machine name" }), "{Control>}a{/Control}New{Enter}");
     expect(act).toHaveBeenCalledWith({ kind: "set_machine", machine: "b", name: "New" });
-    await userEvent.click(screen.getByRole("button", { name: "Power off" }));
-    expect(act).toHaveBeenCalledWith({ kind: "set_power", machine: "b", on: false });
   });
 
   it("an agent rejection is shown with its reason", async () => {

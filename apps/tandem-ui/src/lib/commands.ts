@@ -28,7 +28,8 @@ export interface Command {
 export interface CommandContext {
   go(route: Route): void;
   applyScene(id: string): Promise<ActResult>;
-  setPower(machine: Machine, on: boolean): Promise<ActResult>;
+  /** Cuts every path to the other machine and looks for it again (T-381). */
+  refreshConnection(): Promise<ActResult>;
   measureLink(): Promise<ActResult>;
   /** Opens the setup at a step (0 = the first; 1 = pair). */
   openWizard(step?: number): void;
@@ -36,7 +37,7 @@ export interface CommandContext {
   lockHere(on: boolean): Promise<ActResult>;
   /** Shares (`on`) or stops sharing the keyboard and mouse between the machines (T-380). */
   setShareInput(on: boolean): Promise<ActResult>;
-  can(what: "scenes" | "modules" | "power" | "measure" | "lock" | "share"): boolean;
+  can(what: "scenes" | "modules" | "refresh" | "measure" | "lock" | "share"): boolean;
 }
 
 const GREY = "#6a6d76";
@@ -70,17 +71,8 @@ export function buildCommands(desk: DeskView, ctx: CommandContext, mac: boolean)
 
   const peer: Machine = desk.here === "a" ? "b" : "a";
   const other = m[peer];
-  if (other && ctx.can("power")) {
-    const on = other.power === "on";
-    out.push({
-      id: `power:${peer}`,
-      group: "Machines",
-      title: `${on ? "Power off" : "Power on"} ${other.name}`,
-      detail: on ? "on" : "off",
-      key: "",
-      color: other.color,
-      run: () => ctx.setPower(peer, !on),
-    });
+  if (other && ctx.can("refresh")) {
+    out.push({ id: "link:refresh", group: "Machines", title: "Refresh connection", detail: "cut the paths and reconnect", key: "", color: other.color, run: () => ctx.refreshConnection() });
   }
   // D1: there is no third machine; the other one can be changed (pair again from scratch).
   out.push({ id: "pair:change", group: "Machines", title: "Change the other machine…", detail: "", key: "", color: TEAL, run: () => ctx.openWizard(1) });

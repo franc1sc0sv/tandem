@@ -376,8 +376,8 @@ export class Store implements CommandContext {
     return this.report(this.source.forgetMonitor(id));
   }
 
-  setPower(machine: Machine, on: boolean): Promise<ActResult> {
-    return this.report(this.source.setPower(machine, on));
+  refreshConnection(): Promise<ActResult> {
+    return this.report(this.source.refreshConnection());
   }
 
   async measureLink(path?: LinkKind): Promise<ActResult> {

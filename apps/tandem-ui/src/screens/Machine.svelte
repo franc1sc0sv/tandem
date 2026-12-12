@@ -181,13 +181,6 @@
           ></button>
         {/each}
       </div>
-      {#if !m.here && store.can("power")}
-        {#if m.power === "on"}
-          <Button icon="power" variant="danger" style="--btn-h:38px;--btn-px:15px" onclick={() => store.setPower(machine, false)}>Power off</Button>
-        {:else if m.power === "off"}
-          <span title={wolMac ? undefined : WOL_MISSING}><Button icon="power" style="--btn-h:38px;--btn-px:15px" disabled={!wolMac} onclick={() => store.setPower(machine, true)}>Power on</Button></span>
-        {/if}
-      {/if}
     </header>
 
     {#if m.wake}

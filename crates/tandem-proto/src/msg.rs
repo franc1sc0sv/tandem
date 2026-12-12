@@ -904,6 +904,12 @@ pub enum UiCommand {
         /// Branch name (`tandem/<name>`); by default, the tunnel's title.
         name: Option<String>,
     },
+    /// Refresh the connection with the other machine (T-381): close every path, forget what was
+    /// learned of where it is, look for it again and reconnect, without unpairing or touching the
+    /// configuration. The keyboard and mouse session releases what is held and returns the cursor
+    /// before the cut. It only works on this machine, so it holds even if the other does not
+    /// answer. Answers [`Reply::Done`].
+    RefreshConnection,
 }
 
 /// The agent's configuration, for the UI to show.
@@ -1911,6 +1917,7 @@ pub(crate) mod samples {
             UiCommand::GetInput,
             UiCommand::RequestPermissions,
             UiCommand::CheckLocalNetwork,
+            UiCommand::RefreshConnection,
             UiCommand::GetSetup,
             UiCommand::GetCapabilities,
             UiCommand::KeyProbe { on: true },
@@ -2130,6 +2137,7 @@ pub(crate) mod samples {
             UiCommand::Input { .. } => 48,
             UiCommand::Resize { .. } => 49,
             UiCommand::WatchOutput { .. } => 50,
+            UiCommand::RefreshConnection => 51,
         }
     }
 
@@ -2670,7 +2678,7 @@ mod tests {
         covers(&hellos(), |h| peer_arm(&h.peer), 4);
         covers(&control(), control_arm, 25);
         let cmds: Vec<_> = ui_requests().into_iter().map(|r| r.command).collect();
-        covers(&cmds, ui_command_arm, 51);
+        covers(&cmds, ui_command_arm, 52);
         covers(&modules(), |m| module_state_arm(&m.state), 3);
         covers(&to_ui(), to_ui_arm, 22);
         covers(&monitor_event_kinds(), monitor_event_kind_arm, 10);

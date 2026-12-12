@@ -162,6 +162,39 @@ impl SimNet {
     }
 }
 
+/// A refresh of the connection (T-381) in the simulation: every connection dies (the cut, like
+/// closing every path); the link manager then finds the other agent again over the cables that
+/// answer, as the real network does when it starts following the peer anew.
+#[derive(Debug)]
+pub struct SimRefresh {
+    net: SimNet,
+    count: std::sync::atomic::AtomicU32,
+}
+
+impl SimRefresh {
+    pub fn new(net: SimNet) -> Self {
+        SimRefresh {
+            net,
+            count: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// How many refreshes were made.
+    pub fn count(&self) -> u32 {
+        self.count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl tandemd::agent::LinkRefresh for SimRefresh {
+    fn refresh(&self) -> Result<(), String> {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // The link manager notices the silence and drops the link on its own, which is what
+        // clears the orchestrator's peer; it finds the other agent again over the new connection.
+        self.net.drop_all();
+        Ok(())
+    }
+}
+
 /// One end of a stream over a simulated link.
 ///
 /// With the link dead everything waits forever, without waking anyone:

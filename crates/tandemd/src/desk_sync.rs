@@ -33,6 +33,12 @@ pub fn fingerprint(desk: &Desk) -> String {
     if let Some(at) = json.windows(shared.len()).position(|w| w == shared) {
         json.drain(at..at + shared.len());
     }
+    // And a scene's `input_sharing` (T-381) while it follows the desk, which is how all of them
+    // were written before.
+    let follows = br#","input_sharing":"desk""#;
+    while let Some(at) = json.windows(follows.len()).position(|w| w == follows) {
+        json.drain(at..at + follows.len());
+    }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in json {
         h ^= u64::from(b);
@@ -101,6 +107,30 @@ mod tests {
         used.builtin_display
             .set(Machine::B, tandem_core::BuiltinMode::Extended);
         assert_ne!(fingerprint(&used), fingerprint(&d));
+    }
+
+    /// A scene that follows the desk (the default) leaves the fingerprint of earlier versions;
+    /// one that says otherwise changes it (T-381).
+    #[test]
+    fn a_scene_following_the_desk_keeps_the_old_fingerprint() {
+        let mut d = desk(&["34"]);
+        d.scenes = vec![tandem_core::Scene::new("x", "X")];
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(json.contains(r#","input_sharing":"desk""#));
+        let unused = r#","builtin_display":{"a":null,"b":null}}"#;
+        let old = json
+            .replace(r#","input_sharing":"desk""#, "")
+            .replace(r#","share_input":true"#, "");
+        // Only the desk's own, at the very end, was left out before; a scene's stays.
+        let old = format!("{}}}", old.strip_suffix(unused).unwrap());
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in old.bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        assert_eq!(fingerprint(&d), format!("{h:016x}"));
+        d.scenes[0].input_sharing = tandem_core::SceneSharing::Stop;
+        assert_ne!(fingerprint(&d), format!("{h:016x}"));
     }
 
     /// Sharing on is the default and leaves the fingerprint of earlier versions; turning it off

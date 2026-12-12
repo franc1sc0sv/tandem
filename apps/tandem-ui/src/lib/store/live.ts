@@ -89,9 +89,11 @@ export function checkSnapshot(snap: unknown): asserts snap is Snapshot {
 }
 
 /** Keyboard and mouse according to the desk; what the agent does not say counts as "on" (as in its `Default`). */
-export function prefsOf(desk: Desk): PrefsView {
+export function prefsOf(desk: Desk, scene: string | null = null): PrefsView {
   const on = (m: Machine) => desk.modules?.[m]?.clipboard !== false;
-  return { cmdCtrl: desk.prefs?.cmd_ctrl ?? true, dragFiles: desk.prefs?.drag_files ?? true, shareInput: desk.prefs?.share_input ?? true, clipboard: on("a") && on("b") };
+  const active = scene === null ? undefined : desk.scenes?.find((s) => s.id === scene);
+  const share = active?.input_sharing && active.input_sharing !== "desk" ? { sceneShare: active.input_sharing, sceneName: active.name } : {};
+  return { ...share, cmdCtrl: desk.prefs?.cmd_ctrl ?? true, dragFiles: desk.prefs?.drag_files ?? true, shareInput: desk.prefs?.share_input ?? true, clipboard: on("a") && on("b") };
 }
 
 function permissionsOf(here: MachineCaps): PermissionsView {
@@ -187,7 +189,7 @@ export function deskFromSnapshot(raw: Snapshot, live: LiveByMachine = {}, networ
     monitors,
     scenes: snap.desk.scenes.map((sc) => sceneView(sc, { monitors, name, mac })),
     activeScene: snap.state.scene ?? null,
-    prefs: prefsOf(snap.desk),
+    prefs: prefsOf(snap.desk, snap.state.scene ?? null),
     lockShortcut: snap.desk.shortcuts?.lock ?? ["ScrollLock"],
     locked: snap.input.locked === true,
     trouble,
@@ -532,9 +534,9 @@ export class LiveSource implements Source {
     };
   }
 
-  async setPower(machine: Machine, on: boolean): Promise<ActResult> {
-    const r = await this.bridge.act({ kind: "set_power", machine, on });
-    if (r.kind === "accepted" || r.kind === "done") return { ok: true };
+  async refreshConnection(): Promise<ActResult> {
+    const r = await this.bridge.act({ kind: "refresh_connection" });
+    if (r.kind === "accepted" || r.kind === "done") return { ok: true, text: "Refreshing the connection…" };
     return { ok: false, reason: "reason" in r ? r.reason : "The agent did not accept it" };
   }
 
@@ -796,7 +798,7 @@ export class LiveSource implements Source {
 
   can(what: Capability): boolean {
     if (what === "scenes" || what === "monitors") return this.last.kind === "connected";
-    if (what === "power" || what === "measure") return this.last.kind === "connected" && this.last.peer.kind === "paired";
+    if (what === "refresh" || what === "measure") return this.last.kind === "connected" && this.last.peer.kind === "paired";
     if (what === "cursor" || what === "crossing") return this.last.kind === "connected" && this.last.peer.kind === "paired";
     if (what === "modules" || what === "machine" || what === "lock" || what === "share") return this.last.kind === "connected";
     return false;

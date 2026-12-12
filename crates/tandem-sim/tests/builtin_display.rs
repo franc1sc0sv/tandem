@@ -95,3 +95,79 @@ async fn the_mode_chosen_on_either_machine_is_applied_by_the_mac() {
         Some(&(PANEL, BuiltinState::Own))
     );
 }
+
+/// The Mac of a desk with the PC on, the panel set off by the default mode (T-381 tests).
+async fn mac_with_the_panel_off(
+    wake: Option<Arc<dyn tandem_input::wake::WakeEvents>>,
+) -> (Desk, Arc<FakeDisplayPower>) {
+    let d = Desk::new().await.unwrap();
+    let run = d.power_on(Machine::B).await.unwrap();
+    assert_eq!(run.outcome(), Some(Outcome::Committed), "{:#?}", run.events);
+    let mac = Arc::new(
+        FakeDisplayPower::new([
+            PowerDisplay {
+                id: EXTERNAL,
+                key: Some(key(0x7119)),
+            },
+            PowerDisplay {
+                id: PANEL,
+                key: Some(key(0xA061)),
+            },
+        ])
+        .with_builtin(PANEL),
+    );
+    drop(
+        d.agent(Machine::A).start_displays_with_wake(
+            Arc::new(
+                DisplayGuard::new(mac.clone(), None)
+                    .with_builtin_tick(Duration::ZERO)
+                    .with_off_settle(Duration::ZERO),
+            ),
+            wake,
+        ),
+    );
+    panel_until(&mac, |m| !m.is_on(PANEL)).await;
+    (d, mac)
+}
+
+/// T-381: the PC goes away (no link) and the Mac's own screen comes on within moments, in the
+/// default mode that keeps it off; when the PC is back, the mode applies again.
+#[tokio::test(start_paused = true)]
+async fn the_panel_comes_on_when_the_link_is_lost_and_goes_off_when_it_is_back() {
+    let (d, mac) = mac_with_the_panel_off(None).await;
+    let lost = tokio::time::Instant::now();
+    d.pull_pc_plug();
+    panel_until(&mac, |m| m.is_on(PANEL)).await;
+    assert!(
+        lost.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        lost.elapsed()
+    );
+    assert!(mac.is_on(EXTERNAL), "the external is untouched");
+
+    d.press_pc_power_button();
+    panel_until(&mac, |m| !m.is_on(PANEL)).await;
+}
+
+/// T-381: the Mac wakes with the panel refused (1001) and finds it on within moments, with no
+/// wait for the backoff.
+#[tokio::test(start_paused = true)]
+async fn waking_up_puts_the_panel_back_without_waiting_for_the_backoff() {
+    let wake = tandem_input::wake::FakeWakeEvents::new();
+    let (d, mac) = mac_with_the_panel_off(Some(Arc::new(wake.clone()))).await;
+    mac.set_failing(true);
+    d.pull_pc_plug();
+    // The panel is wanted on and the system refuses, again and again.
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    assert!(!mac.is_on(PANEL), "the system still refuses");
+    mac.set_failing(false);
+    wake.fire();
+    // Within a second of the wake, not at the next backoff.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !mac.is_on(PANEL) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the wake brings the panel back at once");
+}

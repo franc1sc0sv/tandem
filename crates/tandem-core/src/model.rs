@@ -479,6 +479,17 @@ pub struct Desk {
     pub builtin_display: crate::desk::BuiltinDisplays,
 }
 
+impl Desk {
+    /// Whether the keyboard and mouse are shared now (T-381): the active scene's choice, if it
+    /// makes one, and the desk's switch (T-380) otherwise. An unknown scene makes none.
+    pub fn sharing_input(&self, scene: Option<&str>) -> bool {
+        let choice = scene
+            .and_then(|id| self.scenes.iter().find(|s| s.id == id))
+            .map_or_else(Default::default, |s| s.input_sharing);
+        choice.resolve(self.prefs.share_input)
+    }
+}
+
 /// The previous name of [`Desk`].
 pub type Config = Desk;
 

@@ -215,7 +215,7 @@ fn start_displays(agent: &Arc<Agent>, paths: &Paths) {
         previous(info);
     }));
     // The task lives as long as the agent.
-    drop(agent.start_displays(guard));
+    drop(agent.start_displays_with_wake(guard, tandem_input::wake::system()));
 }
 
 impl Daemon {

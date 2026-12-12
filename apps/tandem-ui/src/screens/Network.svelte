@@ -41,6 +41,7 @@
 <div class="page">
   <PageHeader title="Network" search={false}>
     {#snippet actions()}
+      <Button icon="refresh" motion="spin" style="--btn-h:38px;--btn-px:15px" disabled={!store.can("refresh")} onclick={() => store.refreshConnection()}>Refresh connection</Button>
       <Button icon="gauge" motion="tilt" style="--btn-h:38px;--btn-px:15px" disabled={measuring || !store.can("measure")} onclick={measure}>
         {measuring ? `Measuring${measuringName ? ` ${measuringName}` : ""}…` : "Measure bandwidth"}
       </Button>

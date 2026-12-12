@@ -46,9 +46,14 @@ export interface SceneJson {
   both_on?: boolean;
   /** What each Mac does with its built-in display while this scene is active (T-374); `null`: the desk's. */
   builtin_display?: Record<Machine, BuiltinMode | null>;
+  /** Whether the scene shares the keyboard and mouse (T-381); missing: follows the desk. */
+  input_sharing?: SceneSharing;
   /** Global shortcut, with `KeyboardEvent.code` names, all keys at once. */
   shortcut: string[];
 }
+
+/** `tandem_core::SceneSharing`: follow the desk's switch, share, or do not share. */
+export type SceneSharing = "desk" | "share" | "stop";
 
 /** A screen of the custom order (`tandem_core::ScreenRef`). */
 export interface ScreenRefJson {
@@ -359,7 +364,8 @@ export type Notice =
   | { kind: "transfer"; upload: boolean; path: string; done: number; total: number; finished: boolean };
 
 export type Action =
-  | { kind: "set_power"; machine: Machine; on: boolean }
+  /** Cut every path to the other machine and look for it again, without unpairing (T-381). */
+  | { kind: "refresh_connection" }
   | { kind: "start_pairing" }
   | { kind: "confirm_pairing" }
   | { kind: "cancel_pairing" }
