@@ -629,8 +629,14 @@ export class Store implements CommandContext {
     return this.report(this.source.undoDesk(rev));
   }
 
-  setPrefs(p: { cmdCtrl: boolean; dragFiles: boolean }): Promise<ActResult> {
+  setPrefs(p: { cmdCtrl: boolean; dragFiles: boolean; shareInput: boolean }): Promise<ActResult> {
     return this.report(this.source.setPrefs(p));
+  }
+
+  /** The switch that shares (or stops sharing) the keyboard and mouse between the machines (T-380). */
+  setShareInput(on: boolean): Promise<ActResult> {
+    const { cmdCtrl, dragFiles } = this.desk.prefs;
+    return this.setPrefs({ cmdCtrl, dragFiles, shareInput: on });
   }
 
   setBuiltinDisplay(machine: Machine, mode: BuiltinMode): Promise<ActResult> {

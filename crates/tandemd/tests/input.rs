@@ -1688,6 +1688,7 @@ async fn turning_off_cmd_ctrl_and_the_clipboard_in_the_desk_changes_both_engines
     let off = InputPrefs {
         cmd_ctrl: false,
         drag_files: true,
+        share_input: true,
     };
     mac.agent.edit_desk(DeskPatch::Prefs(off)).unwrap();
     // The Mac's clipboard, turned off from the Mac's UI (it goes in the desk, D4).

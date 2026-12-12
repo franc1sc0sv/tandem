@@ -77,7 +77,7 @@ export interface Desk {
   cables?: CableJson[];
   scenes: SceneJson[];
   /** Shared keyboard and mouse (`[prefs]` of the desk). */
-  prefs?: { cmd_ctrl: boolean; drag_files: boolean };
+  prefs?: { cmd_ctrl: boolean; drag_files: boolean; share_input?: boolean };
   /** Modules turned on per machine (`clipboard`…); what is missing counts as "on". */
   modules?: Record<Machine, Record<string, boolean>>;
   /** Desk shortcuts (`[shortcuts]`): the lock one, with `KeyboardEvent.code` names. */
@@ -383,7 +383,7 @@ export type Action =
   /** The MAC with which this machine wakes the other (T-159); `null` deletes it. */
   | { kind: "set_wol"; mac: string | null }
   | { kind: "set_module"; machine: Machine; module: string; on: boolean }
-  | { kind: "set_prefs"; cmd_ctrl: boolean; drag_files: boolean }
+  | { kind: "set_prefs"; cmd_ctrl: boolean; drag_files: boolean; share_input: boolean }
   /** What a Mac does with its built-in display (`EditDesk { BuiltinDisplay }`, T-353). */
   | { kind: "set_builtin_display"; machine: Machine; mode: BuiltinMode }
   /** The desk lock shortcut (`EditDesk { Shortcuts }`); empty = no shortcut. */

@@ -357,6 +357,8 @@ export type Trouble = "none" | "no-agent" | "peer-off" | "link-down" | "permissi
 export interface PrefsView {
   cmdCtrl: boolean;
   dragFiles: boolean;
+  /** The keyboard and mouse are shared between the machines (T-380); off, each keeps its own. */
+  shareInput: boolean;
   /** The shared clipboard is on in both machines. */
   clipboard: boolean;
 }
@@ -421,7 +423,7 @@ export type Topic = "machines" | "resources" | "link" | "network" | "tunnels" | 
 export const ALL_TOPICS: Topic[] = ["machines", "resources", "link", "network", "tunnels", "scenes", "monitors"];
 
 /** What a source can or cannot do yet. */
-export type Capability = "scenes" | "modules" | "power" | "measure" | "crossing" | "machine" | "monitors" | "forget" | "cursor" | "lock";
+export type Capability = "scenes" | "modules" | "power" | "measure" | "crossing" | "machine" | "monitors" | "forget" | "cursor" | "lock" | "share";
 
 /** What arrives with the live cursor (T-128): its position or an edge crossing. */
 export type CursorEvent = Extract<Notice, { kind: "cursor" | "crossed" }>;
@@ -441,7 +443,7 @@ export type ActResult = { ok: true; text?: string; txn?: number } | { ok: false;
 export interface Source {
   start(onDesk: (d: DeskView) => void, onChange?: (c: DeskChange) => void, onTransfer?: (t: TransferView) => void): Promise<void>;
   /** Shared keyboard and mouse: the whole pair is sent. */
-  setPrefs(p: { cmdCtrl: boolean; dragFiles: boolean }): Promise<ActResult>;
+  setPrefs(p: { cmdCtrl: boolean; dragFiles: boolean; shareInput: boolean }): Promise<ActResult>;
   /** What the Mac `machine` does with its built-in display (T-353). */
   setBuiltinDisplay(machine: Machine, mode: BuiltinMode): Promise<ActResult>;
   /** The desk lock shortcut (empty = no shortcut). */

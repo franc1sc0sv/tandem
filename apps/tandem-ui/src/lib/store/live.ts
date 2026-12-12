@@ -54,7 +54,7 @@ export const EMPTY_DESK: DeskView = {
   pair: { peer: { kind: "unpaired" }, pairing: { kind: "idle" } },
   permissions: { needed: false, rows: [], binary: null },
   layout: EMPTY_LAYOUT,
-  prefs: { cmdCtrl: true, dragFiles: true, clipboard: true },
+  prefs: { cmdCtrl: true, dragFiles: true, shareInput: true, clipboard: true },
 };
 
 /** The agent's snapshot does not have the shape this UI version expects. */
@@ -91,7 +91,7 @@ export function checkSnapshot(snap: unknown): asserts snap is Snapshot {
 /** Keyboard and mouse according to the desk; what the agent does not say counts as "on" (as in its `Default`). */
 export function prefsOf(desk: Desk): PrefsView {
   const on = (m: Machine) => desk.modules?.[m]?.clipboard !== false;
-  return { cmdCtrl: desk.prefs?.cmd_ctrl ?? true, dragFiles: desk.prefs?.drag_files ?? true, clipboard: on("a") && on("b") };
+  return { cmdCtrl: desk.prefs?.cmd_ctrl ?? true, dragFiles: desk.prefs?.drag_files ?? true, shareInput: desk.prefs?.share_input ?? true, clipboard: on("a") && on("b") };
 }
 
 function permissionsOf(here: MachineCaps): PermissionsView {
@@ -547,8 +547,8 @@ export class LiveSource implements Source {
     return this.ask({ kind: "rescan", machine });
   }
 
-  setPrefs(p: { cmdCtrl: boolean; dragFiles: boolean }): Promise<ActResult> {
-    return this.ask({ kind: "set_prefs", cmd_ctrl: p.cmdCtrl, drag_files: p.dragFiles });
+  setPrefs(p: { cmdCtrl: boolean; dragFiles: boolean; shareInput: boolean }): Promise<ActResult> {
+    return this.ask({ kind: "set_prefs", cmd_ctrl: p.cmdCtrl, drag_files: p.dragFiles, share_input: p.shareInput });
   }
 
   setBuiltinDisplay(machine: Machine, mode: BuiltinMode): Promise<ActResult> {
@@ -789,7 +789,7 @@ export class LiveSource implements Source {
     if (what === "scenes" || what === "monitors") return this.last.kind === "connected";
     if (what === "power" || what === "measure") return this.last.kind === "connected" && this.last.peer.kind === "paired";
     if (what === "cursor" || what === "crossing") return this.last.kind === "connected" && this.last.peer.kind === "paired";
-    if (what === "modules" || what === "machine" || what === "lock") return this.last.kind === "connected";
+    if (what === "modules" || what === "machine" || what === "lock" || what === "share") return this.last.kind === "connected";
     return false;
   }
 

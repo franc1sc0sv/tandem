@@ -18,6 +18,7 @@
   import { machineIcon } from "../ui/icons";
   import Kbd from "../ui/Kbd.svelte";
   import Sparkline from "../ui/Sparkline.svelte";
+  import Switch from "../ui/Switch.svelte";
   import StateCard from "../ui/StateCard.svelte";
   import { stateCards } from "../lib/states";
 
@@ -193,8 +194,8 @@
           <span class="mono mut ss">{figures.rate}</span>
         </span>
         <span class="stat w110">
-          <span class="st">Input</span>
-          <span class="mono mut ss">{figures.input}</span>
+          <span class="st">Input<span class="fill"></span><span class="sw"><Switch checked={desk.prefs.shareInput} label="Share keyboard and mouse" disabled={!store.can("share")} onchange={(on) => store.setShareInput(on)} /></span></span>
+          <span class="mono mut ss">{desk.prefs.shareInput ? figures.input : "not shared"}</span>
         </span>
       </span>
     </Card>
@@ -405,6 +406,14 @@
   }
   .w110 {
     min-width: 110px;
+  }
+  /* The switch is 22 px tall: negative margins keep the row at the text's height, so the card keeps the mockup's size. */
+  .sw {
+    display: flex;
+    margin: -5px 0;
+  }
+  .st .fill {
+    flex: 1;
   }
   .st {
     display: flex;

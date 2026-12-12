@@ -34,7 +34,9 @@ export interface CommandContext {
   openWizard(step?: number): void;
   /** Locks (`on`) or releases the cursor on this machine (T-129). */
   lockHere(on: boolean): Promise<ActResult>;
-  can(what: "scenes" | "modules" | "power" | "measure" | "lock"): boolean;
+  /** Shares (`on`) or stops sharing the keyboard and mouse between the machines (T-380). */
+  setShareInput(on: boolean): Promise<ActResult>;
+  can(what: "scenes" | "modules" | "power" | "measure" | "lock" | "share"): boolean;
 }
 
 const GREY = "#6a6d76";
@@ -129,6 +131,14 @@ export function buildCommands(desk: DeskView, ctx: CommandContext, mac: boolean)
       desk.locked
         ? { id: "lock:off", group: "Actions", title: "Remove the lock", detail: "the cursor is locked here", key: "", color: GREY, run: () => ctx.lockHere(false) }
         : { id: "lock:on", group: "Actions", title: "Lock here", detail: "the cursor does not cross", key: "", color: GREY, run: () => ctx.lockHere(true) },
+    );
+  }
+  if (ctx.can("share")) {
+    // Only the command that applies for the state (T-380).
+    out.push(
+      desk.prefs.shareInput
+        ? { id: "share:off", group: "Actions", title: "Stop sharing keyboard and mouse", detail: "each machine keeps its own", key: "", color: GREY, run: () => ctx.setShareInput(false) }
+        : { id: "share:on", group: "Actions", title: "Share keyboard and mouse", detail: "not shared now", key: "", color: GREY, run: () => ctx.setShareInput(true) },
     );
   }
   out.push({ id: "wizard:open", group: "Actions", title: "Open setup", detail: "", key: "", color: GREY, run: () => ctx.openWizard() });

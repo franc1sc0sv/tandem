@@ -834,6 +834,11 @@ impl From<TxnEvent> for TxnView {
     }
 }
 
+/// A `set_prefs` that does not say anything about sharing keeps it on (T-380).
+fn share_by_default() -> bool {
+    true
+}
+
 /// What the window can ask for.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -991,6 +996,9 @@ pub enum Action {
     SetPrefs {
         cmd_ctrl: bool,
         drag_files: bool,
+        /// Share the keyboard and mouse between the machines (T-380); on if the UI omits it.
+        #[serde(default = "share_by_default")]
+        share_input: bool,
     },
     /// What the Mac `machine` does with its built-in display (`EditDesk { BuiltinDisplay }`, T-353).
     SetBuiltinDisplay {
@@ -1123,10 +1131,12 @@ impl From<Action> for UiCommand {
             Action::SetPrefs {
                 cmd_ctrl,
                 drag_files,
+                share_input,
             } => UiCommand::EditDesk {
                 patch: DeskPatch::Prefs(InputPrefs {
                     cmd_ctrl,
                     drag_files,
+                    share_input,
                 }),
             },
             Action::SetBuiltinDisplay { machine, mode } => UiCommand::EditDesk {
@@ -2748,7 +2758,7 @@ mac = "aa:bb:cc:dd:ee:ff"
                 "arrangement": null,
                 "scenes": [],
                 "shortcuts": { "lock": ["ScrollLock"] },
-                "prefs": { "cmd_ctrl": true, "drag_files": true },
+                "prefs": { "cmd_ctrl": true, "drag_files": true, "share_input": true },
                 "modules": { "a": {}, "b": {} },
                 "data": { "wifi_cap_percent": 50, "wifi_cap_mbps": null },
                 "cables": [],
@@ -3134,7 +3144,8 @@ mac = "aa:bb:cc:dd:ee:ff"
             UiCommand::EditDesk {
                 patch: DeskPatch::Prefs(InputPrefs {
                     cmd_ctrl: false,
-                    drag_files: true
+                    drag_files: true,
+                    share_input: true
                 })
             }
         );

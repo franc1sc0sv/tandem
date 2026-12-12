@@ -415,7 +415,7 @@
     "mockup": "V3-Desk",
     "screen": {
       "name": "screen",
-      "similarity": 0.9795,
+      "similarity": 0.979,
       "worstTile": 0.6013,
       "ok": true
     },
@@ -474,7 +474,7 @@
     "mockup": "V3-Desk",
     "screen": {
       "name": "screen",
-      "similarity": 0.9606,
+      "similarity": 0.96,
       "worstTile": 0.3193,
       "ok": true
     },

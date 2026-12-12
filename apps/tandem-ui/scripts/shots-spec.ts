@@ -90,6 +90,12 @@ export interface Content {
 /** The sidebar of the main screens (V3-Desk, V3-Arrangement, V3-Network…). */
 export const SIDEBAR: Region = { name: "sidebar", mockupSelector: 'nav[aria-label="Main"]' };
 
+/** T-380: the "Share" switch of the link card (right end) is not in the mockup. */
+export const SHARE_SWITCH: Ignore = {
+  rect: { x: 1120, y: 318, width: 120, height: 44 },
+  reason: "T-380: the switch that shares the keyboard and mouse is not in the mockup",
+};
+
 /** D1: there is no third machine, so the sidebar has no "Add machine". */
 export const NO_ADD_MACHINE: Ignore = {
   mockupSelector: 'nav[aria-label="Main"] a[href="F-AddHost.dc.html"]',
@@ -295,7 +301,9 @@ export const SETTINGS: ShotSpec[] = [
     { app: ".pane > .row:nth-child(7)", reason: "T-345: \"Forget this pair and pair again\" has no counterpart in the mockup (the pair can go stale after a reinstall)" },
   ]),
   { ...settingsShot("settings-shortcuts", "shortcuts", [tab("Shortcuts")]), query: `${DEMO}&pconly` },
-  settingsShot("settings-keyboard", "keyboard", [tab("Keyboard and mouse")]),
+  settingsShot("settings-keyboard", "keyboard", [tab("Keyboard and mouse")], [
+    { app: ".share-row", reason: "T-380: the switch that shares the keyboard and mouse is not in the mockup" },
+  ]),
   settingsShot("settings-updates", "updates", [tab("Updates")]),
   { ...settingsShot("settings-updates-checked", "updates-checked", [tab("Updates"), 'button:has-text("Check now")']), unhover: true },
   settingsShot("settings-advanced", "advanced", [tab("Advanced")], [
@@ -378,6 +386,7 @@ export const TRAY: ShotSpec = {
     mockup: "x-dc > div",
     masks: [
       { app: NONE, mockup: '.lnk:has-text("Lock here")', reason: "Without the action in the IPC there is no button (T-112, G6)" },
+      { app: ".sharing", reason: "T-380: the switch that shares the keyboard and mouse is not in the mockup" },
     ],
     min: SCREEN_GATE,
   },
@@ -484,7 +493,7 @@ export const SHOTS: ShotSpec[] = [
     mockup: "V3-Desk",
     width: W,
     height: H,
-    ignore: [NO_ADD_MACHINE],
+    ignore: [NO_ADD_MACHINE, SHARE_SWITCH],
     regions: [{ ...SIDEBAR, min: SIDEBAR_GATE }],
     // T-113: the whole screen. T-356 removed the "Add machine" card (D1) from the mockup itself:
     // the two machine cards fill the row, so nothing there is masked (Power on/off live inside
@@ -497,7 +506,7 @@ export const SHOTS: ShotSpec[] = [
   ...[
     ["scene-macbook-only", "MacBook only"],
     ["scene-game", "Game"],
-  ].map(([state, label]): ShotSpec => ({ name: `desk-${state}`, page: "index.html", query: DEMO, hash: "#/desk", mockup: "V3-Desk", state, width: W, height: H, clicks: [`.scene:has-text("${label}")`], ignore: [NO_ADD_MACHINE], min: SCREEN_GATE })),
+  ].map(([state, label]): ShotSpec => ({ name: `desk-${state}`, page: "index.html", query: DEMO, hash: "#/desk", mockup: "V3-Desk", state, width: W, height: H, clicks: [`.scene:has-text("${label}")`], ignore: [NO_ADD_MACHINE, SHARE_SWITCH], min: SCREEN_GATE })),
   // T-345: the notice of another machine looking for a pair while the paired one is silent. The mockup has no such
   // state: it is captured and measured but has no threshold.
   { name: "desk-offer", page: "index.html", query: `${DEMO}&trouble=peer-off&offer`, hash: "#/desk", mockup: "V3-Desk", width: W, height: H, ignore: [NO_ADD_MACHINE] },
