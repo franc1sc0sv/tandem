@@ -113,11 +113,16 @@ pub fn migrate_panel_ids(
     let mut changed = false;
     let mut renamed: BTreeMap<String, String> = BTreeMap::new();
     for cable in &mut desk.cables {
+        let monitor = cable.monitor.clone();
         let end = cable.end_mut(me);
-        let Some(old) = end.screen.clone().filter(|s| tandem_core::is_engine_screen(s)) else {
+        let Some(old) = end
+            .screen
+            .clone()
+            .filter(|s| tandem_core::is_engine_screen(s))
+        else {
             continue;
         };
-        let new = links.get(&cable.monitor).cloned();
+        let new = links.get(&monitor).cloned();
         if let Some(n) = &new {
             renamed.insert(old.clone(), n.clone());
         }
@@ -377,7 +382,11 @@ mod tests {
         };
         let (g5, m34, other) = (key(5), key(34), key(99));
         let mut desk = Config::default();
-        for (monitor, old) in [("g5", "screen-2"), ("m34", "screen-3"), ("gone", "screen-4")] {
+        for (monitor, old) in [
+            ("g5", "screen-2"),
+            ("m34", "screen-3"),
+            ("gone", "screen-4"),
+        ] {
             let mut c = tandem_core::MonitorCable::new(monitor);
             c.a.screen = Some(old.into());
             desk.cables.push(c);
@@ -428,10 +437,7 @@ mod tests {
             .map(|r| (r.machine, r.id.as_str()))
             .collect();
         // The G5's old `screen-2` is now `screen-1`; the unknown ones are dropped; the PC's stay.
-        assert_eq!(
-            order,
-            [(Machine::B, "screen-3"), (Machine::A, "screen-1")]
-        );
+        assert_eq!(order, [(Machine::B, "screen-3"), (Machine::A, "screen-1")]);
         // A second pass changes nothing.
         assert!(!migrate_panel_ids(&mut desk, Machine::A, &keys, &now));
     }
