@@ -72,7 +72,7 @@ export interface StateContext {
 
 /** The mockup's sample texts, per card: the only thing that differs from the generic gallery. */
 const EXAMPLE: Record<string, Partial<Pick<StateCardSpec, "title" | "body" | "mono" | "code">>> = {
-  off: { title: "PC-Desktop is off", body: "Its card is dimmed and the mouse no longer crosses to it. MacBook Pro can wake it over the network." },
+  off: { title: "PC-Desktop is off", body: "Its card is dimmed and the mouse no longer crosses to it." },
   cable: {
     title: "The USB-C cable was unplugged",
     body: "Keyboard and mouse carried on over Wi-Fi without a break (0.6 s). Sending 2 workspaces is paused until a cable comes back, or you can send them over Wi-Fi now.",

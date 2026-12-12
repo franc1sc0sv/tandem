@@ -156,6 +156,7 @@
   </section>
 
   {#if a && b}
+    <div class="lslot">
     <Card href="#/network" delay={0.16} class="link" label="Link between {a.name} and {b.name}: {linkName}">
       <span class="node"><span class="ndot" style="background:{a.color}"></span><span class="nt">{a.name}</span></span>
       <svg viewBox="0 0 600 40" preserveAspectRatio="none" class="wire" aria-hidden="true">
@@ -167,7 +168,6 @@
       </svg>
       <span class="node"><span class="nt">{b.name}</span><span class="ndot" style="background:{b.color}"></span></span>
       <span class="sep"></span>
-      <button type="button" class="refresh" title="Cut the paths and look for the other machine again" disabled={!store.can("refresh")} onclick={(e) => { e.preventDefault(); e.stopPropagation(); void store.refreshConnection(); }}><Icon name="refresh" size={14} />Refresh</button>
       <span class="stats" title={figures.title || undefined}>
         <span class="stat w130">
           <span class="st"><Icon name={link.kind === "wifi" ? "wifi" : "bolt"} size={13} color={a.color} />{linkName}</span>
@@ -179,6 +179,8 @@
         </span>
       </span>
     </Card>
+      <button type="button" class="refresh" aria-label="Refresh connection" title="Refresh connection: cut the paths and look for the other machine again" disabled={!store.can("refresh")} onclick={() => void store.refreshConnection()}><Icon name="refresh" size={14} /></button>
+    </div>
   {/if}
 
   <section class="bottom">
@@ -648,17 +650,27 @@
     position: relative;
     display: grid;
   }
+  .lslot {
+    position: relative;
+    display: grid;
+  }
   .refresh {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 22px;
+    height: 22px;
+    display: grid;
+    place-items: center;
     background: none;
-    border: 1px solid #2c2e35;
-    border-radius: 8px;
-    color: #c9cbd2;
-    padding: 4px 10px;
-    font-size: 12px;
+    border: 0;
+    border-radius: 6px;
+    color: #6a6d76;
     cursor: pointer;
+    padding: 0;
+  }
+  .refresh:hover:not(:disabled) {
+    color: #c9cbd2;
   }
   .refresh:disabled {
     opacity: 0.5;
