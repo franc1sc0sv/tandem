@@ -69,7 +69,7 @@ enum Step {
 /// Why a session ended.
 #[derive(Debug, thiserror::Error)]
 pub enum SyncEnd {
-    #[error("stopped: the link changed")]
+    #[error("stopped on purpose (role change, sharing off or the agent quitting), not a lost link")]
     Stopped,
     #[error("link: {0}")]
     Link(#[from] TransportError),
