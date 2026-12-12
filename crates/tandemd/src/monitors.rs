@@ -216,6 +216,11 @@ impl MonitorHub {
         changed
     }
 
+    /// This machine's screens with their EDID identity, as the input engine reads them.
+    pub fn screens(&self) -> Vec<(String, DisplayKey)> {
+        lock(&self.screens).clone()
+    }
+
     /// The EDID identity of each monitor this machine sees, channel or not.
     pub fn keys(&self) -> BTreeMap<String, DisplayKey> {
         lock(&self.keys).clone()

@@ -45,27 +45,103 @@ pub fn from_spec(s: &ScreenSpec) -> Screen {
     )
 }
 
-/// The ones a machine reads, with an id per screen (`screen-1`, `screen-2`...; saved `[[cables]]`
-/// refer to them, and `Desk::migrate_legacy_ids` renames the old `pantalla-N`). The id only has to be unique on its machine, so it
-/// does not depend on the side.
-pub fn detected(bounds: &[Rect]) -> Vec<Screen> {
-    bounds
+/// The id the machine's own panel (a MacBook's) always has (T-378). It is not numbered with the
+/// others: it comes and goes (the built-in display mode, T-353), and an index that moved every
+/// time it did would give its id to an external screen, and a saved `[[cables]]` end to the panel.
+pub const BUILTIN_ID: &str = "builtin";
+
+/// The id of each screen the engine reads, in the order of `displays`: `screen-1`, `screen-2`...
+/// for the external ones and [`BUILTIN_ID`] for the machine's own panel (saved `[[cables]]` refer
+/// to them, and `Desk::migrate_legacy_ids` renames the old `pantalla-N`). The id only has to be
+/// unique on its machine, so it does not depend on the side. Empty screens have none.
+fn ids(displays: &[Display]) -> Vec<Option<String>> {
+    let mut n = 0;
+    let mut panel = false;
+    displays
         .iter()
-        .filter(|r| r.width > 0 && r.height > 0)
-        .enumerate()
-        .map(|(i, r)| Screen::new(format!("screen-{}", i + 1).as_str().into(), *r, 1.0))
+        .map(|d| {
+            if d.rect.width == 0 || d.rect.height == 0 {
+                None
+            } else if d.builtin && !panel {
+                panel = true;
+                Some(BUILTIN_ID.to_owned())
+            } else {
+                n += 1;
+                Some(format!("screen-{n}"))
+            }
+        })
+        .collect()
+}
+
+pub fn detected(displays: &[Display]) -> Vec<Screen> {
+    ids(displays)
+        .into_iter()
+        .zip(displays)
+        .filter_map(|(id, d)| Some(Screen::new(id?.as_str().into(), d.rect, 1.0)))
         .collect()
 }
 
 /// The EDID identity of each screen [`detected`] names, under the same id (T-340): `displays`
 /// come in the order of the bounds, each with the identity the system gives, if it gives one.
 pub fn detected_keys(displays: &[Display]) -> Vec<(String, DisplayKey)> {
-    displays
-        .iter()
-        .filter(|(r, _)| r.width > 0 && r.height > 0)
-        .enumerate()
-        .filter_map(|(i, (_, key))| Some((format!("screen-{}", i + 1), (*key)?)))
+    ids(displays)
+        .into_iter()
+        .zip(displays)
+        .filter_map(|(id, d)| Some((id?, d.key?)))
         .collect()
+}
+
+/// One-time migration of the ids saved before the panel had its own (T-378): then the engine
+/// numbered every screen by its place in the list, panel included, so with the panel on the
+/// 34" could be `screen-3` and today the same number names another monitor. For `me`, each
+/// engine id in the `[[cables]]` ends and in the custom order is rewritten to the id its monitor
+/// has now, by EDID (`keys`: monitor to identity; `screens`: [`detected_keys`]). One whose
+/// monitor is not listed or has no identity is suspect, never left pointing at a guess: the
+/// cable end is cleared (it is learned again) and the order entry dropped (the screen then joins
+/// its machine). Declared `[[screens]]` are the user's ids and are not touched. `true` if
+/// something changed.
+pub fn migrate_panel_ids(
+    desk: &mut Config,
+    me: Machine,
+    keys: &BTreeMap<String, DisplayKey>,
+    screens: &[(String, DisplayKey)],
+) -> bool {
+    if desk.screens_of(me).next().is_some() {
+        return false;
+    }
+    let links = tandem_core::link_screens(keys, screens);
+    let mut changed = false;
+    let mut renamed: BTreeMap<String, String> = BTreeMap::new();
+    for cable in &mut desk.cables {
+        let end = cable.end_mut(me);
+        let Some(old) = end.screen.clone().filter(|s| tandem_core::is_engine_screen(s)) else {
+            continue;
+        };
+        let new = links.get(&cable.monitor).cloned();
+        if let Some(n) = &new {
+            renamed.insert(old.clone(), n.clone());
+        }
+        if new.as_deref() != Some(old.as_str()) {
+            end.screen = new;
+            changed = true;
+        }
+    }
+    if let Some(arr) = desk.arrangement.as_mut() {
+        let before = arr.order.clone();
+        arr.order = before
+            .iter()
+            .filter_map(|r| {
+                if r.machine != me || !tandem_core::is_engine_screen(&r.id) {
+                    return Some(r.clone());
+                }
+                renamed
+                    .get(&r.id)
+                    .map(|id| tandem_core::ScreenRef::new(me, id.clone()))
+            })
+            .collect();
+        changed |= arr.order != before;
+    }
+    changed
 }
 
 /// The derived link of each monitor, by id ([`crate::monitors::MonitorHub::links`]).
@@ -191,17 +267,173 @@ mod tests {
         Screen::new(id.into(), Rect::new(x, 0, w, 1440), 1.0)
     }
 
+    fn ext(x: i32, w: u32) -> Display {
+        Display::external(Rect::new(x, 0, w, 1440), None)
+    }
+
+    fn panel(x: i32) -> Display {
+        Display {
+            rect: Rect::new(x, 0, 1512, 982),
+            key: None,
+            builtin: true,
+        }
+    }
+
     #[test]
     fn detected_screens_get_one_id_each() {
         let got = detected(&[
-            Rect::new(-3440, 0, 3440, 1440),
-            Rect::new(0, 0, 0, 10),
-            Rect::new(0, 0, 1512, 982),
+            ext(-3440, 3440),
+            Display::external(Rect::new(0, 0, 0, 10), None),
+            ext(0, 1512),
         ]);
         let ids: Vec<_> = got.iter().map(|s| s.id.0.as_str()).collect();
         assert_eq!(ids, ["screen-1", "screen-2"]);
         assert_eq!(got[0].rect, Rect::new(-3440, 0, 3440, 1440));
         assert_eq!(got[1].scale, 1.0);
+    }
+
+    /// T-378: the built-in panel has its own id; the external screens keep theirs whether it is
+    /// on or not and wherever the system lists it (a saved `[[cables]]` end cannot move to it).
+    #[test]
+    fn the_built_in_panel_never_takes_the_id_of_an_external_screen() {
+        let ids = |d: &[Display]| -> Vec<(String, i32)> {
+            detected(d)
+                .into_iter()
+                .map(|s| (s.id.0, s.rect.x))
+                .collect()
+        };
+        let off = ids(&[ext(0, 2560), ext(2560, 3440)]);
+        let first = ids(&[panel(-1512), ext(0, 2560), ext(2560, 3440)]);
+        let last = ids(&[ext(0, 2560), ext(2560, 3440), panel(-1512)]);
+        let middle = ids(&[ext(0, 2560), panel(-1512), ext(2560, 3440)]);
+        for on in [&first, &last, &middle] {
+            let mut externals: Vec<_> = on
+                .iter()
+                .filter(|(id, _)| id != BUILTIN_ID)
+                .cloned()
+                .collect();
+            externals.sort();
+            assert_eq!(externals, {
+                let mut o = off.clone();
+                o.sort();
+                o
+            });
+            assert!(on.contains(&(BUILTIN_ID.to_owned(), -1512)));
+        }
+        // With the 34" off the panel still is `builtin`, not the 34"'s `screen-2`.
+        assert_eq!(
+            ids(&[ext(0, 2560), panel(-1512)]),
+            [("screen-1".to_owned(), 0), (BUILTIN_ID.to_owned(), -1512)]
+        );
+    }
+
+    /// T-378: a panel with the id `builtin` is a screen of its machine in the geometry: the
+    /// cursor enters it, and the crossing to the PC is computed with the whole union.
+    #[test]
+    fn the_built_in_panel_is_part_of_the_macs_geometry() {
+        let mac = detected(&[panel(-1512), ext(0, 2560)]);
+        let pc = [mon("27", 0, 2560)];
+        let l = layout(
+            &Config::default(),
+            &both_on(),
+            Machine::A,
+            (&mac, &pc),
+            &Links::new(),
+            LayoutOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(l.screens(Machine::A).len(), 2);
+        assert!(
+            l.screens(Machine::A)
+                .iter()
+                .any(|s| s.id == BUILTIN_ID.into())
+        );
+    }
+
+    /// T-378: the 34" (`screen-2`, cable end of the Mac) shows the PC and leaves the Mac's
+    /// geometry; the panel, listed in its place, keeps its screen and the PC still crosses to it.
+    #[test]
+    fn a_monitor_hidden_from_the_mac_does_not_take_the_panel_with_it() {
+        let mut desk = Config::default();
+        let mut cable = tandem_core::MonitorCable::new("m34");
+        cable.a.screen = Some("screen-2".into());
+        desk.cables.push(cable);
+        let links = Links::from([("m34".to_owned(), link(LinkState::ShowsMachine(Machine::B)))]);
+        // The 34" is no longer in the system's list while it shows the PC: the panel is second.
+        let mac = detected(&[ext(0, 2560), panel(-1512)]);
+        let arr = arrangement(&desk, &both_on(), Machine::A, &mac, &[], &links);
+        let ids: Vec<_> = arr.a.iter().map(|s| s.id.0.as_str()).collect();
+        assert_eq!(ids, ["screen-1", BUILTIN_ID]);
+    }
+
+    /// T-378: a config saved while the panel was numbered (`[panel, G5, 34"]`, the 34" as
+    /// `screen-3`) points at the right monitors after the panel gets its own id.
+    #[test]
+    fn a_config_saved_with_the_panel_numbered_is_remapped_by_edid() {
+        let key = |p| DisplayKey {
+            vendor: 1,
+            product: p,
+            serial: 0,
+        };
+        let (g5, m34, other) = (key(5), key(34), key(99));
+        let mut desk = Config::default();
+        for (monitor, old) in [("g5", "screen-2"), ("m34", "screen-3"), ("gone", "screen-4")] {
+            let mut c = tandem_core::MonitorCable::new(monitor);
+            c.a.screen = Some(old.into());
+            desk.cables.push(c);
+        }
+        let mut named = tandem_core::MonitorCable::new("named");
+        named.a.screen = Some("desk-left".into());
+        desk.cables.push(named);
+        desk.arrangement = Some(tandem_core::Arrangement {
+            order: vec![
+                tandem_core::ScreenRef::new(Machine::A, "screen-3"),
+                tandem_core::ScreenRef::new(Machine::B, "screen-3"),
+                tandem_core::ScreenRef::new(Machine::A, "screen-1"),
+                tandem_core::ScreenRef::new(Machine::A, "screen-2"),
+            ],
+            ..Default::default()
+        });
+        // Today: the panel is `builtin`, the G5 `screen-1`; the 34" is not listed.
+        let now = detected_keys(&[
+            Display {
+                key: Some(other),
+                ..panel(-1512)
+            },
+            Display::external(Rect::new(0, 0, 2560, 1440), Some(g5)),
+        ]);
+        let keys = BTreeMap::from([
+            ("g5".to_owned(), g5),
+            ("m34".to_owned(), m34),
+            ("named".to_owned(), other),
+        ]);
+        assert!(migrate_panel_ids(&mut desk, Machine::A, &keys, &now));
+        let end = |m: &str| {
+            desk.cables
+                .iter()
+                .find(|c| c.monitor == m)
+                .and_then(|c| c.a.screen.clone())
+        };
+        assert_eq!(end("g5").as_deref(), Some("screen-1"));
+        // Not listed: it must not keep a number that now names the G5.
+        assert_eq!(end("m34"), None);
+        assert_eq!(end("gone"), None);
+        assert_eq!(end("named").as_deref(), Some("desk-left"));
+        let order: Vec<_> = desk
+            .arrangement
+            .as_ref()
+            .unwrap()
+            .order
+            .iter()
+            .map(|r| (r.machine, r.id.as_str()))
+            .collect();
+        // The G5's old `screen-2` is now `screen-1`; the unknown ones are dropped; the PC's stay.
+        assert_eq!(
+            order,
+            [(Machine::B, "screen-3"), (Machine::A, "screen-1")]
+        );
+        // A second pass changes nothing.
+        assert!(!migrate_panel_ids(&mut desk, Machine::A, &keys, &now));
     }
 
     /// T-340: the identity of each screen goes under the same id [`detected`] gives it.
@@ -213,16 +445,27 @@ mod tests {
             serial: 0,
         };
         let displays = [
-            (Rect::new(0, 0, 1512, 982), None),
-            (Rect::new(0, 0, 0, 10), Some(key(9))),
-            (Rect::new(1512, 0, 3440, 1440), Some(key(0x7105))),
+            ext(0, 1512),
+            Display::external(Rect::new(0, 0, 0, 10), Some(key(9))),
+            Display::external(Rect::new(1512, 0, 3440, 1440), Some(key(0x7105))),
         ];
-        let rects: Vec<Rect> = displays.iter().map(|(r, _)| *r).collect();
-        let ids: Vec<_> = detected(&rects).into_iter().map(|s| s.id.0).collect();
+        let ids: Vec<_> = detected(&displays).into_iter().map(|s| s.id.0).collect();
         assert_eq!(ids, ["screen-1", "screen-2"]);
         assert_eq!(
             detected_keys(&displays),
             [("screen-2".to_owned(), key(0x7105))]
+        );
+        let mut with_panel = displays;
+        with_panel[0] = Display {
+            key: Some(key(1)),
+            ..panel(0)
+        };
+        assert_eq!(
+            detected_keys(&with_panel),
+            [
+                (BUILTIN_ID.to_owned(), key(1)),
+                ("screen-1".to_owned(), key(0x7105))
+            ]
         );
     }
 

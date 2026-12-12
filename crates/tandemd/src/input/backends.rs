@@ -390,7 +390,7 @@ impl InputBackends for PlatformInput {
     }
 
     fn screens(&self) -> Result<Vec<Screen>, String> {
-        Ok(detected(&platform::screens()?))
+        Ok(detected(&platform::screen_list()?))
     }
 
     fn screen_keys(&self) -> Result<Vec<(String, DisplayKey)>, String> {
@@ -422,6 +422,11 @@ mod platform {
     pub fn screens() -> Result<Vec<Rect>, String> {
         let mut sink = CgSink::new().map_err(|e| e.to_string())?;
         sink.screens().map_err(|e| e.to_string())
+    }
+
+    /// The screens with which one is the machine's own panel, for their ids (T-378).
+    pub fn screen_list() -> Result<Vec<Display>, String> {
+        displays()
     }
 
     /// The same screens with the EDID identity CoreGraphics gives for each one.
@@ -489,6 +494,14 @@ mod platform {
         })
     }
 
+    /// The screens as the engine numbers them; none is marked as the machine's own panel.
+    pub fn screen_list() -> Result<Vec<Display>, String> {
+        Ok(screens()?
+            .into_iter()
+            .map(|r| Display::external(r, None))
+            .collect())
+    }
+
     /// The same monitors with the EDID Windows saved for each one; with only the whole virtual
     /// desktop, none.
     pub fn displays() -> Result<Vec<Display>, String> {
@@ -548,6 +561,11 @@ mod platform {
 
     pub fn screens() -> Result<Vec<Rect>, String> {
         Err("this system does not report its screens".to_owned())
+    }
+
+    pub fn screen_list() -> Result<Vec<tandem_input::displays::Display>, String> {
+        screens()?;
+        Ok(Vec::new())
     }
 
     pub fn displays() -> Result<Vec<tandem_input::displays::Display>, String> {
