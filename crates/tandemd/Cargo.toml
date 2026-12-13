@@ -25,6 +25,7 @@ tandem-env = { path = "../tandem-env" }
 tandem-files = { path = "../tandem-files" }
 tandem-workspace = { path = "../tandem-workspace" }
 tandem-input = { path = "../tandem-input" }
+tandem-journal = { path = "../tandem-journal" }
 tandem-link = { path = "../tandem-link" }
 tandem-monitor = { path = "../tandem-monitor" }
 tandem-peripherals = { path = "../tandem-peripherals" }

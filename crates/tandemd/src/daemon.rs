@@ -68,6 +68,18 @@ pub fn start(
     backends: Backends,
     net: NetOptions,
 ) -> Result<Daemon, StartError> {
+    start_with_journal(cfg, paths, backends, net, None)
+}
+
+/// Like [`start`], with the audit journal this agent writes to (T-376); without one it uses
+/// the process's, if there is one. Two agents in one process (the tests) each get their own.
+pub fn start_with_journal(
+    cfg: AgentConfig,
+    paths: &Paths,
+    backends: Backends,
+    net: NetOptions,
+    journal: Option<Arc<tandem_journal::Journal>>,
+) -> Result<Daemon, StartError> {
     let identity =
         Identity::load_or_create(&paths.identity_file()).map_err(StartError::Identity)?;
     tracing::info!(
@@ -100,8 +112,13 @@ pub fn start(
             (agent, input)
         }
     };
+    let agent = match journal {
+        Some(j) => agent.with_journal(j),
+        None => agent,
+    };
     let agent = Arc::new(agent);
     agent.set_config_file(paths.config.clone());
+    drop(crate::audit::spawn(&agent));
     if platform {
         start_monitors(&agent);
         start_displays(&agent, paths);

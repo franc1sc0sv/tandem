@@ -301,6 +301,10 @@ impl<C: Capture> ServerDriver<C> {
         }
         self.publish();
         tracing::info!("input session (with the keyboard) ended: {end}");
+        tandem_journal::record(
+            "input.session.end",
+            tandem_journal::json!({"role": "server", "reason": end.to_string()}),
+        );
         end
     }
 
@@ -313,6 +317,10 @@ impl<C: Capture> ServerDriver<C> {
         grace: Grace,
         stop: impl Future<Output = ()>,
     ) -> SessionEnd {
+        tandem_journal::record(
+            "input.session.start",
+            tandem_journal::json!({"role": "server"}),
+        );
         let mut wire = Wire::new(grace);
         let end = self.serve_on(&mut wire, first, paths, grace, stop).await;
         wire.bye().await;
@@ -952,6 +960,10 @@ impl<I: Injector> ClientDriver<I> {
         inject(&mut self.injector, release);
         focus(&mut self.injector, &self.here, false);
         tracing::info!("input session (without the keyboard) ended: {end}");
+        tandem_journal::record(
+            "input.session.end",
+            tandem_journal::json!({"role": "client", "reason": end.to_string()}),
+        );
         end
     }
 
@@ -964,6 +976,10 @@ impl<I: Injector> ClientDriver<I> {
         grace: Grace,
         stop: impl Future<Output = ()>,
     ) -> SessionEnd {
+        tandem_journal::record(
+            "input.session.start",
+            tandem_journal::json!({"role": "client"}),
+        );
         let mut wire = ClientWire::new(grace, first);
         let end = self.serve_on(&mut wire, paths, grace, stop).await;
         wire.bye().await;
@@ -995,6 +1011,7 @@ impl<I: Injector> ClientDriver<I> {
 
         let mut beats = Beats::new();
         let mut hist = Histogram::new();
+        let mut rollup = tandem_journal::rollup::Rollup::new(std::time::Instant::now());
         // Where the time goes: capture -> datagram read here, and how long injecting takes.
         let mut recv_hist = Histogram::new();
         let mut inject_hist = Histogram::new();
@@ -1091,18 +1108,70 @@ impl<I: Injector> ClientDriver<I> {
                 _ = report.tick() => {
                     if let Some(l) = hist.take() {
                         let (recv, inj) = (recv_hist.take(), inject_hist.take());
-                        tracing::info!(
-                            n = l.count,
-                            p50_us = l.p50_us,
-                            p99_us = l.p99_us,
-                            max_us = l.max_us,
-                            recv_p50_us = recv.map(|r| r.p50_us),
-                            recv_p99_us = recv.map(|r| r.p99_us),
-                            inject_p50_us = inj.map(|r| r.p50_us),
-                            inject_p99_us = inj.map(|r| r.p99_us),
-                            inject_max_us = inj.map(|r| r.max_us),
-                            "input latency (capture → injection; recv: capture → datagram read)"
+                        let verdict = rollup.add(
+                            std::time::Instant::now(),
+                            tandem_journal::rollup::Window {
+                                count: l.count,
+                                p50_us: l.p50_us,
+                                p99_us: l.p99_us,
+                                max_us: l.max_us,
+                            },
                         );
+                        // Steady-state windows are a line a minute; slow ones always (T-376).
+                        macro_rules! window_line {
+                            ($level:ident) => {
+                                tracing::$level!(
+                                    n = l.count,
+                                    p50_us = l.p50_us,
+                                    p99_us = l.p99_us,
+                                    max_us = l.max_us,
+                                    recv_p50_us = recv.map(|r| r.p50_us),
+                                    recv_p99_us = recv.map(|r| r.p99_us),
+                                    inject_p50_us = inj.map(|r| r.p50_us),
+                                    inject_p99_us = inj.map(|r| r.p99_us),
+                                    inject_max_us = inj.map(|r| r.max_us),
+                                    "input latency (capture → injection; recv: capture → datagram read)"
+                                )
+                            };
+                        }
+                        if verdict.log_info {
+                            window_line!(info);
+                        } else {
+                            window_line!(debug);
+                        }
+                        if (tandem_journal::rollup::Window {
+                            count: l.count,
+                            p50_us: l.p50_us,
+                            p99_us: l.p99_us,
+                            max_us: l.max_us,
+                        })
+                        .is_slow()
+                        {
+                            tandem_journal::record(
+                                "latency.slow",
+                                tandem_journal::json!({
+                                    "what": "input", "events": l.count, "p50_us": l.p50_us,
+                                    "p99_us": l.p99_us, "max_us": l.max_us,
+                                    "recv_p99_us": recv.map(|r| r.p99_us),
+                                    "inject_p99_us": inj.map(|r| r.p99_us),
+                                }),
+                            );
+                        }
+                        if let Some(summary) = verdict.summary {
+                            tandem_journal::record("latency.summary", summary.fields("input"));
+                            // The clock offset between the machines, so the two journals can
+                            // be put on one timeline.
+                            if let Some(off) = beats.sync().offset_us() {
+                                tandem_journal::record(
+                                    "link.clock",
+                                    tandem_journal::json!({
+                                        "offset_us": off,
+                                        "rtt_us": beats.sync().rtt_us(),
+                                        "meaning": "peer clock minus own clock",
+                                    }),
+                                );
+                            }
+                        }
                         latency.send_replace(Some(l));
                         wire.send(&StreamMsg::Latency(l)).await;
                     }

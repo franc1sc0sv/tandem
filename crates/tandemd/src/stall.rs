@@ -28,6 +28,23 @@ pub fn start_watchdog() -> std::io::Result<()> {
 }
 
 fn log(report: Report) {
+    let (kind, name, ms, running): (&str, Option<&str>, u128, &[String]) = match &report {
+        Report::Stalled {
+            name,
+            length,
+            running,
+        } => ("stalled", Some(name), length.as_millis(), running),
+        Report::StillStalled {
+            name,
+            so_far,
+            running,
+        } => ("still_stalled", Some(name), so_far.as_millis(), running),
+        Report::ProcessFrozen { length } => ("process_frozen", None, length.as_millis(), &[]),
+    };
+    tandem_journal::record(
+        "stall",
+        tandem_journal::json!({"kind": kind, "what": name, "ms": ms as u64, "running": running}),
+    );
     tracing::warn!("stall: {report}");
 }
 

@@ -18,6 +18,7 @@ serde.workspace = true
 sha2.workspace = true
 socket2.workspace = true
 tandem-core = { path = "../tandem-core" }
+tandem-journal = { path = "../tandem-journal" }
 tandem-proto = { path = "../tandem-proto" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time", "sync"] }

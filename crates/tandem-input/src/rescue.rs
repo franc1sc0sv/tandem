@@ -298,7 +298,15 @@ impl WindowRescue {
                     normal: m.orig.normal,
                     state: m.orig.state,
                 };
-                if let Err(e) = self.mover.place(id, back) {
+                let placed = self.mover.place(id, back);
+                tandem_journal::record(
+                    "window.rescue",
+                    tandem_journal::json!({
+                        "action": "returned_home", "window": id,
+                        "error": placed.as_ref().err().map(ToString::to_string),
+                    }),
+                );
+                if let Err(e) = placed {
                     tracing::info!(window = id, "a window stays where it was moved: {e}");
                 }
             }
@@ -350,6 +358,10 @@ impl WindowRescue {
             };
             match self.mover.place(w.id, to) {
                 Ok(after) => {
+                    tandem_journal::record(
+                        "window.rescue",
+                        tandem_journal::json!({"action": "moved_to_visible_screen", "window": w.id}),
+                    );
                     inner.bounces.entry(w.id).or_default().push(now);
                     inner.moved.insert(
                         w.id,

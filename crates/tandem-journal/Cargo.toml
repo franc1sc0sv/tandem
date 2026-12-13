@@ -1,0 +1,19 @@
+[package]
+name = "tandem-journal"
+description = "Audit journal: structured JSONL, one record per state change, never dropped silently (T-376)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flate2.workspace = true
+getrandom.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
