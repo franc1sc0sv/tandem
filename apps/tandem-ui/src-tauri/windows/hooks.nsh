@@ -1,7 +1,10 @@
 ; Tandem NSIS installer hooks (inserted by the Tauri bundler; see
 ; docs/dev/install-windows.md). tandemd.exe and tandemw.exe are copied to $INSTDIR as sidecars.
 ;
-; - Before copying and before uninstalling: the agent is stopped, or it would leave the .exe files locked.
+; - Before copying and before uninstalling: the agent and the `tandem.exe` of $INSTDIR (an AI session's
+;   `tandem mcp`) are stopped, or they would leave the .exe files locked. Before copying, it also waits
+;   for the files to be free and aborts if not; after copying, it checks that tandem and tandemd are
+;   the installer's version (T-383). The in-app updater (passive, $UpdateMode = 1) runs the same hooks.
 ; - On install: `tandemd --install` registers tandemw.exe (a scheduled task with the highest
 ;   privileges if there is an administrator, otherwise HKCU\...\Run); then the agent is
 ;   started so as not to wait for the next login. No config is installed: the agent
@@ -19,14 +22,58 @@
   Pop $R0
   nsis_tauri_utils::KillProcessCurrentUser "tandemd.exe"
   Pop $R0
+  ; tandem.exe (CLI and MCP server, T-383): an AI session keeps `tandem mcp` alive and it locks the
+  ; file, so the update left an old tandem.exe next to a new agent. It is not killed by name (a
+  ; `tandem.exe` from another folder is not ours): only those whose path is inside $INSTDIR.
+  System::Call 'kernel32::SetEnvironmentVariable(t "TANDEM_INSTDIR", t "$INSTDIR")i.r0'
+  nsExec::ExecToLog `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d=$$env:TANDEM_INSTDIR.TrimEnd('\')+'\'; Get-Process -Name tandem -ErrorAction SilentlyContinue | Where-Object { $$_.Path -and $$_.Path.StartsWith($$d,[StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue; exit 0"`
+  Pop $R0
   Sleep 500
+!macroend
+
+; Waits (20 s) until the four executables of $INSTDIR can be opened for writing, that is, until
+; nobody holds them. If one stays locked the install is aborted: a half update (new agent, old
+; CLI, protocol mismatch) is worse than no update (T-383).
+!macro TANDEM_WAIT_UNLOCK
+  System::Call 'kernel32::SetEnvironmentVariable(t "TANDEM_INSTDIR", t "$INSTDIR")i.r0'
+  nsExec::ExecToStack `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d=$$env:TANDEM_INSTDIR; $$end=(Get-Date).AddSeconds(20); do { $$bad=@(); foreach($$n in 'tandem.exe','tandemd.exe','tandemw.exe','tandem-ui.exe'){ $$p=Join-Path $$d $$n; if(Test-Path -LiteralPath $$p){ try{ $$f=[IO.File]::Open($$p,'Open','ReadWrite','None'); $$f.Dispose() }catch{ $$bad+=$$n } } }; if($$bad.Count -eq 0){ exit 0 }; Start-Sleep -Milliseconds 500 } while((Get-Date) -lt $$end); Write-Output ('locked: '+($$bad -join ', ')); exit 1"`
+  Pop $R0
+  Pop $R1
+  ${If} $R0 != 0
+    DetailPrint "Files in use: $R1"
+    ${IfNot} ${Silent}
+      MessageBox MB_ICONSTOP|MB_OK "Tandem could not be installed because a program is still using its files ($R1). Close the AI sessions or terminals that use tandem, and run the installer again."
+    ${EndIf}
+    SetErrorLevel 5
+    Abort "Files in use: $R1"
+  ${EndIf}
+!macroend
+
+; After copying: the CLI and the agent must be the version of this installer (T-383). If the
+; copy of any of them was skipped, the install fails instead of ending with mixed versions.
+!macro TANDEM_VERIFY_VERSIONS
+  System::Call 'kernel32::SetEnvironmentVariable(t "TANDEM_INSTDIR", t "$INSTDIR")i.r0'
+  System::Call 'kernel32::SetEnvironmentVariable(t "TANDEM_EXPECTED", t "${VERSION}")i.r0'
+  nsExec::ExecToStack `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$bad=@(); foreach($$n in 'tandem','tandemd'){ $$o=(& (Join-Path $$env:TANDEM_INSTDIR ($$n+'.exe')) --version 2>&1 | Out-String).Trim(); if($$o -ne ($$n+' '+$$env:TANDEM_EXPECTED)){ $$bad+=($$n+': '+$$o) } }; if($$bad.Count -eq 0){ exit 0 }; Write-Output ($$bad -join '; '); exit 1"`
+  Pop $R0
+  Pop $R1
+  ${If} $R0 != 0
+    DetailPrint "Mixed versions: $R1"
+    ${IfNot} ${Silent}
+      MessageBox MB_ICONSTOP|MB_OK "The installation is incomplete: some files were not updated to ${VERSION} ($R1). Close the programs that use Tandem and run the installer again."
+    ${EndIf}
+    SetErrorLevel 6
+    Abort "Mixed versions: $R1"
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
   !insertmacro TANDEM_STOP_AGENT
+  !insertmacro TANDEM_WAIT_UNLOCK
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  !insertmacro TANDEM_VERIFY_VERSIONS
   DetailPrint "Registering tandemd to start at login"
   nsExec::ExecToLog '"$INSTDIR\tandemd.exe" --install'
   Pop $R0
