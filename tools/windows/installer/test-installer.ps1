@@ -151,6 +151,10 @@ try {
 } finally { $lock.Dispose() }
 
 Write-Host '== reinstall on top (update) with tandem mcp running: the user config is kept'
+# The failed install stopped the agent and `tandem mcp` exits without one: start it again.
+Start-Process -FilePath $launcher
+Wait-Until { Get-Process -Name tandemd -ErrorAction SilentlyContinue } 20 'tandemd did not start again'
+Start-Sleep -Seconds 2
 $mcp = [Diagnostics.Process]::Start($psi2)
 Start-Sleep -Seconds 2
 if ($mcp.HasExited) { Fail 'tandem mcp exited by itself' }
