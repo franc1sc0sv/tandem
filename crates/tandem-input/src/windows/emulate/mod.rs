@@ -367,6 +367,11 @@ impl<S: InputSink> Emulator<S> {
             CursorState::Hidden if !self.forced => {
                 self.sink.force_cursor(true)?;
                 self.forced = true;
+                // Not drawn yet (no mouse that MouseKeys convinces, or it takes a moment): one
+                // real mouse input so Windows registers a mouse now, not on the next tick (T-375).
+                if self.sink.cursor_state() != CursorState::Showing {
+                    self.nudge(now)?;
+                }
                 Ok(())
             }
             CursorState::Hidden => {
