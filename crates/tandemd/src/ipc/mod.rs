@@ -54,7 +54,7 @@ mod unix;
 #[cfg(unix)]
 pub use unix::{UnixIpcListener as PlatformListener, bind, connect, connect_as, default_endpoint};
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 #[cfg(windows)]
 pub use windows::{PipeListener as PlatformListener, bind, connect, connect_as, default_endpoint};
 
