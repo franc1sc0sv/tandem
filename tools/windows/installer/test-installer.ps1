@@ -77,7 +77,12 @@ function Invoke-Silent([string]$exe) {
 
 function Install-Silent {
     $code = Invoke-Silent $Installer
-    if ($code -ne 0) { Fail "the installer exited with $code" }
+    if ($code -ne 0) {
+        $why = Join-Path $env:TEMP 'tandem-install-error.txt'
+        if (Test-Path $why) { Write-Host "installer: $(Get-Content -Raw $why)" }
+        Get-Process | Where-Object { $_.Path -like "$installDir\*" } | ForEach-Object { Write-Host "running from the install folder: $($_.Name) $($_.Id)" }
+        Fail "the installer exited with $code"
+    }
 }
 
 function Assert-Installed {

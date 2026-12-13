@@ -33,14 +33,20 @@
 
 ; Waits (20 s) until the four executables of $INSTDIR can be opened for writing, that is, until
 ; nobody holds them. If one stays locked the install is aborted: a half update (new agent, old
-; CLI, protocol mismatch) is worse than no update (T-383).
+; CLI, protocol mismatch) is worse than no update (T-383). On each round it stops again any
+; process running from $INSTDIR (one may have been started after TANDEM_STOP_AGENT), and on
+; failure it names the processes that still run from there.
 !macro TANDEM_WAIT_UNLOCK
   System::Call 'kernel32::SetEnvironmentVariable(t "TANDEM_INSTDIR", t "$INSTDIR")i.r0'
-  nsExec::ExecToStack `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d=$$env:TANDEM_INSTDIR; $$end=(Get-Date).AddSeconds(20); do { $$bad=@(); foreach($$n in 'tandem.exe','tandemd.exe','tandemw.exe','tandem-ui.exe'){ $$p=Join-Path $$d $$n; if(Test-Path -LiteralPath $$p){ try{ $$f=[IO.File]::Open($$p,'Open','ReadWrite','None'); $$f.Dispose() }catch{ $$bad+=$$n } } }; if($$bad.Count -eq 0){ exit 0 }; Start-Sleep -Milliseconds 500 } while((Get-Date) -lt $$end); Write-Output ('locked: '+($$bad -join ', ')); exit 1"`
+  nsExec::ExecToStack `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d=$$env:TANDEM_INSTDIR; $$pre=$$d.TrimEnd('\')+'\'; $$end=(Get-Date).AddSeconds(20); do { $$ours=@(Get-Process -ErrorAction SilentlyContinue | Where-Object { $$_.Path -and $$_.Name -ne 'uninstall' -and $$_.Path.StartsWith($$pre,[StringComparison]::OrdinalIgnoreCase) }); $$ours | Stop-Process -Force -ErrorAction SilentlyContinue; $$bad=@(); foreach($$n in 'tandem.exe','tandemd.exe','tandemw.exe','tandem-ui.exe'){ $$p=Join-Path $$d $$n; if(Test-Path -LiteralPath $$p){ try{ $$f=[IO.File]::Open($$p,'Open','ReadWrite','None'); $$f.Dispose() }catch{ $$bad+=$$n } } }; if($$bad.Count -eq 0){ exit 0 }; Start-Sleep -Milliseconds 500 } while((Get-Date) -lt $$end); Write-Output ('locked: '+($$bad -join ', ')+'; running: '+(($$ours | ForEach-Object { $$_.Name+' '+$$_.Id }) -join ', ')); exit 1"`
   Pop $R0
   Pop $R1
   ${If} $R0 != 0
     DetailPrint "Files in use: $R1"
+    ; Silent mode shows nothing: the reason is left in %TEMP% for whoever ran it (and CI).
+    FileOpen $R2 "$TEMP\tandem-install-error.txt" w
+    FileWrite $R2 "Files in use: $R1"
+    FileClose $R2
     ${IfNot} ${Silent}
       MessageBox MB_ICONSTOP|MB_OK "Tandem could not be installed because a program is still using its files ($R1). Close the AI sessions or terminals that use tandem, and run the installer again."
     ${EndIf}
@@ -59,6 +65,10 @@
   Pop $R1
   ${If} $R0 != 0
     DetailPrint "Mixed versions: $R1"
+    ; Silent mode shows nothing: the reason is left in %TEMP% for whoever ran it (and CI).
+    FileOpen $R2 "$TEMP\tandem-install-error.txt" w
+    FileWrite $R2 "Mixed versions: $R1"
+    FileClose $R2
     ${IfNot} ${Silent}
       MessageBox MB_ICONSTOP|MB_OK "The installation is incomplete: some files were not updated to ${VERSION} ($R1). Close the programs that use Tandem and run the installer again."
     ${EndIf}
