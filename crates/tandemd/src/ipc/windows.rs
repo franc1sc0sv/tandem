@@ -60,12 +60,14 @@ pub async fn connect(name: &Path) -> Result<IpcClient<NamedPipeClient>, IpcError
 
 /// Like [`connect`], introducing itself as `peer` (`tandem mcp` and the CLI, as a client).
 pub async fn connect_as(name: &Path, peer: Peer) -> Result<IpcClient<NamedPipeClient>, IpcError> {
-    // All instances busy: the server creates another right away.
+    // All instances busy: the server creates another when it gets back to its accept loop.
+    // While the agent starts that can take over 1 s (several `tandem mcp` of an AI session
+    // connecting at once during startup, T-383), so it waits up to 5 s.
     let mut tries = 0;
     let client = loop {
         match ClientOptions::new().open(name) {
             Ok(c) => break c,
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) && tries < 50 => {
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) && tries < 250 => {
                 tries += 1;
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
