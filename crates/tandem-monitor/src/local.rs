@@ -664,7 +664,7 @@ mod tests {
         assert!(sets(&r.bus, r.std).is_empty() && sets(&r.bus, r.factory).is_empty());
     }
 
-    /// T-340: the 34" only answers DDC on the input it shows. The machine on the other input
+    /// T-340: a monitor whose DDC does not answer (DDC/CI off, a cable without DDC). The machine
     /// still has its EDID: it announces it as present without a channel, never opens it, never
     /// reads it and never writes to it; and it can tell which of its screens it is.
     #[test]
@@ -711,6 +711,20 @@ mod tests {
         r.local.scan().unwrap();
         let again: Vec<u32> = r.local.channels().iter().map(|c| c.latency_ms).collect();
         assert_eq!(first, again);
+    }
+
+    /// T-347: the Mac's first request on the inactive HDMI can be dropped; the probe asks again
+    /// and the monitor still gets its channel instead of `NoChannel`.
+    #[test]
+    fn a_dropped_first_probe_still_gives_a_channel() {
+        let mut r = rig();
+        r.bus.drop_next(r.std, 1);
+        let chans = r.local.scan().unwrap();
+        let std = chans
+            .iter()
+            .find(|c| c.id == id_of(&r, true))
+            .expect("the standard monitor is announced");
+        assert!(std.compat.is_compatible(), "{:?}", std.compat);
     }
 
     #[test]

@@ -38,7 +38,7 @@ struct Shared {
     via: BTreeMap<MonitorHandle, BTreeMap<Machine, MonitorInput>>,
     ops: Vec<(Machine, BusOp)>,
     /// Cables whose DDC does not answer: the system lists the monitor with its EDID, but
-    /// nothing reaches it (the 34" only answers on the input it shows, T-340).
+    /// nothing reaches it (DDC/CI off in the menu, a cable without DDC, T-340).
     silent: BTreeSet<(MonitorHandle, Machine)>,
     /// Machine → how many of its next Gets get the reply to another request, and which code
     /// (`None`: the other machine's latest request for another code).

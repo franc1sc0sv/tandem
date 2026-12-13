@@ -1,8 +1,8 @@
 //! A monitor recognized by its EDID without a DDC channel (T-340), with two real agents and
-//! the `monitor-ddc` doubles. The 34" only answers DDC on the input it shows: the PC (B, over DP)
-//! has the channel while it shows the PC, and the Mac (A, over HDMI) only has the EDID. The desk
-//! still gets one monitor with both connections, learns which screen it is on each machine and
-//! the geometry drops the screen of the machine the monitor does not show.
+//! the `monitor-ddc` doubles. Here the Mac's cable (A, over HDMI) does not carry DDC (for example
+//! DDC/CI off or an adapter without it), so only the PC (B, over DP) has the channel and the Mac
+//! only has the EDID. The desk still gets one monitor with both connections, learns which
+//! screen it is on each machine and the geometry drops the screen of the machine the monitor does not show.
 
 use std::time::Duration;
 
