@@ -4258,7 +4258,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-cli"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "anyhow",
  "proptest",
@@ -4276,7 +4276,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-clipboard"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "arboard",
  "objc2-app-kit",
@@ -4294,7 +4294,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-core"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "pollster",
  "proptest",
@@ -4306,7 +4306,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-env"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "proptest",
  "serde_json",
@@ -4319,7 +4319,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-files"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "blake3",
  "dispatch2",
@@ -4343,7 +4343,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-hw"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "anyhow",
  "monitor-ddc",
@@ -4361,7 +4361,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-input"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4388,7 +4388,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-journal"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "flate2",
  "getrandom 0.4.3",
@@ -4400,7 +4400,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-link"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "bytes",
  "ed25519-dalek",
@@ -4428,7 +4428,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-monitor"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "monitor-ddc",
  "proptest",
@@ -4440,7 +4440,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-peripherals"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "proptest",
  "serde",
@@ -4454,7 +4454,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-power"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "proptest",
  "serde",
@@ -4465,7 +4465,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-proto"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "postcard",
  "proptest",
@@ -4476,7 +4476,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-sim"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "bytes",
  "monitor-ddc",
@@ -4497,7 +4497,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-tunnel"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
@@ -4513,7 +4513,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-ui"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "proptest",
  "serde",
@@ -4533,7 +4533,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-workspace"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "getrandom 0.4.3",
  "proptest",
@@ -4549,7 +4549,7 @@ dependencies = [
 
 [[package]]
 name = "tandemd"
-version = "1.0.2-rc.5"
+version = "1.0.2-rc.6"
 dependencies = [
  "anyhow",
  "dirs",

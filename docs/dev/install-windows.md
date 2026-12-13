@@ -132,7 +132,7 @@ On macOS these commands do not exist: there the start is a LaunchAgent installed
 From *Settings → Apps → Tandem → Uninstall* (or `uninstall.exe`, `/S` for
 unattended). The uninstaller:
 
-1. stops the user's `tandemw.exe` and `tandemd.exe`;
+1. stops the user's `tandemw.exe` and `tandemd.exe` and the `tandem.exe` of the install folder;
 2. runs `tandemd --uninstall` (removes the `tandemd` value from `Run`);
 3. deletes the binaries, the shortcuts and the *Apps* entry.
 
@@ -145,8 +145,12 @@ bundler's language files for the version `@tauri-apps/cli` pins, so refresh them
 reinstall with the data kept and the other machine was reset, Tandem offers to forget the old pair
 (T-345). Deleting them forces pairing again.
 
-On an update (installing one version over another) the installer stops the agent
-before copying, replaces the binaries, registers the start again and starts it again.
+On an update (installing one version over another, also the in-app one, which is passive and runs the same
+hooks) the installer stops the agent and the `tandem.exe` processes of the install folder (by path; an
+AI session's `tandem mcp` keeps the file locked), waits up to 20 s for the four executables to be free
+and aborts with exit code 5 if one is still locked, replaces the binaries, checks that `tandem` and
+`tandemd` report the installer's version (exit code 6 if not), registers the start again and starts it again
+(T-383). The secure desktop service lives in its own folder and does not include `tandem.exe`.
 
 ## Building the installer
 
@@ -180,7 +184,7 @@ The `installer (windows)` job builds the installer, uploads it as the artifact
 `tandem-windows-installer` and runs `test-installer.ps1`: it installs silently, checks the
 files, the `Run` value, that `tandemd` is running and that it generated a valid PC
 config (the installer carries none);
-reinstalls over it and checks that the user's config did not change; uninstalls and checks that
+reinstalls over it with a `tandem.exe mcp` holding the file (it must be stopped, the CLI and the agent end on the same version, a `tandem.exe` from another folder survives, and a lock the installer cannot lift makes it fail) and checks that the user's config did not change; uninstalls and checks that
 the agent stopped, that the `Run` value and the binaries disappeared and that the config was
 kept. **Do not run it on the daily-use PC**: it really installs and uninstalls.
 

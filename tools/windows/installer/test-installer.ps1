@@ -3,7 +3,9 @@
 # highest privileges if the installer runs as administrator, as in CI; otherwise the
 # Run key) and that the agent starts without a
 # config and generates it itself (T-082: the installer ships no template), reinstall on top
-# (update), uninstall and check that nothing of the program is left.
+# (update) with a `tandem.exe mcp` holding the file (T-383: it must be stopped, the four
+# executables end on the same version, and an unstoppable lock makes the installer fail instead of
+# leaving mixed versions), uninstall and check that nothing of the program is left.
 #
 # Usage: pwsh tools/windows/installer/test-installer.ps1 -Installer <Tandem_..._x64-setup.exe>
 # Careful: it really installs and uninstalls for the current user; do not run it on the daily-use PC.
@@ -19,6 +21,7 @@ $config = Join-Path $dataDir 'tandem.toml'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $launcher = Join-Path $installDir 'tandemw.exe'
 $daemon = Join-Path $installDir 'tandemd.exe'
+$cli = Join-Path $installDir 'tandem.exe'
 
 function Fail([string]$msg) {
     $logs = Join-Path $dataDir 'logs'
@@ -74,7 +77,12 @@ function Invoke-Silent([string]$exe) {
 
 function Install-Silent {
     $code = Invoke-Silent $Installer
-    if ($code -ne 0) { Fail "the installer exited with $code" }
+    if ($code -ne 0) {
+        $why = Join-Path $env:TEMP 'tandem-install-error.txt'
+        if (Test-Path $why) { Write-Host "installer: $(Get-Content -Raw $why)" }
+        Get-Process | Where-Object { $_.Path -like "$installDir\*" } | ForEach-Object { Write-Host "running from the install folder: $($_.Name) $($_.Id)" }
+        Fail "the installer exited with $code"
+    }
 }
 
 function Assert-Installed {
@@ -99,6 +107,11 @@ function Assert-Installed {
         if ($null -ne (Get-TaskXml)) { Fail 'a user-writable path must not have the elevated task' }
         Ok "Run key -> $actual"
     }
+    # T-383: the CLI and the agent must be the same version after installing or updating.
+    $vd = (& $daemon --version | Out-String).Trim() -replace '^tandemd ', ''
+    $vc = (& $cli --version | Out-String).Trim() -replace '^tandem ', ''
+    if (-not $vd -or $vd -ne $vc) { Fail "mixed versions: tandemd '$vd' and tandem '$vc'" }
+    Ok "tandem and tandemd on version $vd"
     Wait-Until { Get-Process -Name tandemd -ErrorAction SilentlyContinue } 20 'tandemd did not start after install'
     Ok 'tandemd running'
     # The agent generates it on startup, with the monitors it detects.
@@ -117,11 +130,52 @@ Write-Host '== install'
 Install-Silent
 Assert-Installed
 
-Write-Host '== reinstall on top (update): the user config is kept'
+Write-Host '== update with a tandem mcp holding tandem.exe (T-383)'
+# A decoy tandem.exe outside the install folder must survive: only ours is stopped.
+$decoyDir = Join-Path $env:RUNNER_TEMP 'tandem-decoy'
+if (-not $env:RUNNER_TEMP) { $decoyDir = Join-Path ([IO.Path]::GetTempPath()) 'tandem-decoy' }
+New-Item -ItemType Directory -Force -Path $decoyDir | Out-Null
+# Not a copy of our CLI: `tandem mcp` exits by itself when the installer stops the agent, which
+# would look like the installer killed it. Any long-running program named tandem.exe will do.
+Copy-Item -Force (Join-Path $env:SystemRoot 'System32\PING.EXE') (Join-Path $decoyDir 'tandem.exe')
+$psi = [Diagnostics.ProcessStartInfo]::new((Join-Path $decoyDir 'tandem.exe'), '-n 600 127.0.0.1')
+$psi.RedirectStandardOutput = $true
+$psi.RedirectStandardInput = $true; $psi.UseShellExecute = $false
+$decoy = [Diagnostics.Process]::Start($psi)
+$psi2 = [Diagnostics.ProcessStartInfo]::new($cli, 'mcp')
+$psi2.RedirectStandardInput = $true; $psi2.UseShellExecute = $false
+$mcp = [Diagnostics.Process]::Start($psi2)
+Start-Sleep -Seconds 2
+if ($mcp.HasExited) { Fail 'tandem mcp exited by itself; it cannot hold the file' }
+Ok "tandem mcp (pid $($mcp.Id)) holds $cli"
+
+Write-Host '== an unstoppable lock must make the installer fail, not leave mixed versions'
+$mcp.Kill(); $mcp.WaitForExit()
+$lock = [IO.File]::Open($cli, 'Open', 'Read', 'Read')
+try {
+    $code = Invoke-Silent $Installer
+    if ($code -eq 0) { Fail 'the installer ended OK with tandem.exe locked by a foreign process' }
+    Ok "installer failed (code $code) with tandem.exe locked"
+} finally { $lock.Dispose() }
+
+Write-Host '== reinstall on top (update) with tandem mcp running: the user config is kept'
+# The failed install stopped the agent and `tandem mcp` exits without one: start it again.
+Start-Process -FilePath $launcher
+Wait-Until { Get-Process -Name tandemd -ErrorAction SilentlyContinue } 20 'tandemd did not start again'
+Start-Sleep -Seconds 2
+$mcp = [Diagnostics.Process]::Start($psi2)
+Start-Sleep -Seconds 2
+if ($mcp.HasExited) { Fail 'tandem mcp exited by itself' }
 Add-Content -Path $config -Value '# user change'
 $before = Get-Content -Raw $config
 Install-Silent
 Assert-Installed
+if (-not $mcp.HasExited) { Fail 'the installer did not stop the tandem mcp of the install folder' }
+Ok 'tandem mcp of the install folder stopped and tandem.exe replaced'
+if ($decoy.HasExited) { Fail 'the installer killed a tandem.exe from another folder' }
+Ok 'tandem.exe from another folder untouched'
+$decoy.Kill(); $decoy.WaitForExit()
+Remove-Item -Recurse -Force $decoyDir
 if ((Get-Content -Raw $config) -ne $before) { Fail 'reinstalling changed the user config' }
 Ok 'user config intact'
 
