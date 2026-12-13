@@ -27,6 +27,52 @@ pub enum ServerOutput {
     Warp(Point),
 }
 
+/// Why the focus entered or left the other machine (T-385): it goes to the audit journal
+/// (`input.focus.enter` / `input.focus.leave`) so a stuck cursor can be explained afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusCause {
+    /// The cursor crossed an edge.
+    Edge,
+    /// This machine had no visible screen: the focus went to the other one by itself.
+    Settle,
+    /// The fixed emergency shortcut ([`ServerSession::EMERGENCY`]).
+    Emergency,
+    /// The other machine's agent restarted: the client is not the one that held the focus.
+    PeerRestart,
+    /// The link dropped or changed.
+    LinkLost,
+    /// The capture refused to take local input.
+    GrabRefused,
+    /// The geometry changed and the focus no longer made sense.
+    Layout,
+}
+
+impl FocusCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Edge => "edge",
+            Self::Settle => "settle",
+            Self::Emergency => "emergency",
+            Self::PeerRestart => "peer_restart",
+            Self::LinkLost => "link_lost",
+            Self::GrabRefused => "grab_refused",
+            Self::Layout => "layout",
+        }
+    }
+}
+
+/// One change of focus, for the journal. The screen counts are those of the geometry at that
+/// moment: a `0` on the local side is what used to leave the cursor with no way back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusTransition {
+    /// `true` = the focus went to the other machine.
+    pub entered: bool,
+    pub cause: FocusCause,
+    pub edge: Option<Side>,
+    pub local_screens: usize,
+    pub remote_screens: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Focus {
     Local,
@@ -88,9 +134,15 @@ pub struct ServerSession {
     /// The edge crossings since the last time the driver collected them
     /// ([`Self::take_crossings`]); for the live cursor (T-128).
     crossings: Vec<Crossing>,
+    /// Focus changes since the driver last collected them ([`Self::take_transitions`]).
+    transitions: Vec<FocusTransition>,
 }
 
 impl ServerSession {
+    /// Emergency shortcut: Ctrl+Alt+Esc (either side of Ctrl and Alt). It is fixed and cannot
+    /// be turned off: it is the way out when the focus is stuck on the other machine.
+    pub const EMERGENCY: &'static str = "Ctrl+Alt+Esc";
+
     /// `resync_every`: how many datagrams apart one goes with the absolute position
     /// (in addition to the one that goes out when the mouse stops). `0` = on all.
     pub fn new(machine: Machine, layout: Layout, cursor: Point, resync_every: u32) -> Self {
@@ -113,6 +165,7 @@ impl ServerSession {
             file_drag_flag: None,
             now_us: 0,
             crossings: Vec::new(),
+            transitions: Vec::new(),
         }
     }
 
@@ -248,6 +301,62 @@ impl ServerSession {
             .unwrap_or_default()
     }
 
+    /// The focus changes since the last call, oldest first.
+    pub fn take_transitions(&mut self) -> Vec<FocusTransition> {
+        std::mem::take(&mut self.transitions)
+    }
+
+    fn transition(&mut self, entered: bool, cause: FocusCause, edge: Option<Side>) {
+        let t = FocusTransition {
+            entered,
+            cause,
+            edge,
+            local_screens: self.layout.screens(self.machine).len(),
+            remote_screens: self.layout.screens(self.machine.other()).len(),
+        };
+        tracing::info!(
+            entered,
+            cause = cause.as_str(),
+            edge = ?edge,
+            local_screens = t.local_screens,
+            remote_screens = t.remote_screens,
+            "focus changed"
+        );
+        self.transitions.push(t);
+    }
+
+    /// With the key just pressed, is the emergency shortcut complete? Compared by the key
+    /// itself (Esc) and the held modifiers, whatever side they are on.
+    fn emergency_hit(&self, usage: HidUsage) -> bool {
+        use crate::event::ModifierKey::{AltLeft, AltRight, ControlLeft, ControlRight};
+        let m = self.pressed.modifiers();
+        usage == HidUsage::key(0x29)
+            && (m.contains(ControlLeft) || m.contains(ControlRight))
+            && (m.contains(AltLeft) || m.contains(AltRight))
+    }
+
+    /// Takes the focus back to this machine, whatever the state: the lock, the layout or
+    /// the lack of local screens do not matter. It goes to the last valid local point, to the
+    /// centre of the first local screen, or, with no screen, where the cursor was.
+    fn emergency_return(&mut self, out: &mut Vec<ServerOutput>) {
+        tracing::warn!("{}: the focus comes back to this machine", Self::EMERGENCY);
+        self.locked = false;
+        let back = self.local_return_point();
+        self.leave(back, None, FocusCause::Emergency, out);
+    }
+
+    /// The other machine's agent is a new process: it knows nothing of the focus it held, so
+    /// the cursor comes back here and it is told to release whatever it restored.
+    pub fn peer_restarted(&mut self) -> Vec<ServerOutput> {
+        let mut out = Vec::new();
+        if self.is_remote() {
+            tracing::warn!("the other machine restarted: the focus comes back to this machine");
+            let back = self.local;
+            self.leave(back, None, FocusCause::PeerRestart, &mut out);
+        }
+        out
+    }
+
     /// Records that the cursor crossed from `from` to the other machine through `edge` (the
     /// side it left through) or, when the crossing was not a movement, the edge facing it.
     fn crossed(&mut self, from: Machine, edge: Option<Side>) {
@@ -308,7 +417,7 @@ impl ServerSession {
                 match self.layout.step_edge(self.machine, self.local, dx, dy) {
                     (Motion::Local(p), _) => self.local = p,
                     (Motion::Cross { to, pos }, edge) if to != self.machine => {
-                        self.enter(pos, edge, out)
+                        self.enter(pos, edge, FocusCause::Edge, out)
                     }
                     // It should not happen: crossing "to itself" is staying.
                     (Motion::Cross { pos, .. }, _) => self.local = pos,
@@ -322,6 +431,11 @@ impl ServerSession {
         match event {
             InputEvent::Key { usage, state } => {
                 self.record(&event);
+                if state == KeyState::Pressed && self.emergency_hit(usage) {
+                    // Not forwarded: the other machine must not see the way out.
+                    self.emergency_return(out);
+                    return;
+                }
                 // It is always forwarded: the client decides whether anything changes (a key
                 // pressed before entering is not pressed over there).
                 out.push(ServerOutput::Stream(StreamMsg::Key {
@@ -389,13 +503,22 @@ impl ServerSession {
                 }
                 self.focus = Focus::Remote { pos: p };
             }
-            Motion::Cross { to, pos: back } if to == self.machine => self.leave(back, edge, out),
+            Motion::Cross { to, pos: back } if to == self.machine => {
+                self.leave(back, edge, FocusCause::Edge, out)
+            }
             Motion::Cross { pos: p, .. } => self.focus = Focus::Remote { pos: p },
         }
     }
 
-    fn enter(&mut self, pos: Point, edge: Option<Side>, out: &mut Vec<ServerOutput>) {
+    fn enter(
+        &mut self,
+        pos: Point,
+        edge: Option<Side>,
+        cause: FocusCause,
+        out: &mut Vec<ServerOutput>,
+    ) {
         self.crossed(self.machine, edge);
+        self.transition(true, cause, edge);
         self.settled = false;
         self.focus = Focus::Remote { pos };
         self.pending = Pending::default();
@@ -409,8 +532,15 @@ impl ServerSession {
         }));
     }
 
-    fn leave(&mut self, back: Point, edge: Option<Side>, out: &mut Vec<ServerOutput>) {
+    fn leave(
+        &mut self,
+        back: Point,
+        edge: Option<Side>,
+        cause: FocusCause,
+        out: &mut Vec<ServerOutput>,
+    ) {
         self.crossed(self.machine.other(), edge);
+        self.transition(false, cause, edge);
         self.settled = false;
         self.focus = Focus::Local;
         // What was pending was for the client, which now releases everything.
@@ -504,7 +634,7 @@ impl ServerSession {
                 )
             };
             tracing::info!("a screen of this machine is visible again: the cursor comes back");
-            self.leave(back, None, &mut out);
+            self.leave(back, None, FocusCause::Layout, &mut out);
             return out;
         }
         if let Focus::Remote { pos } = self.focus {
@@ -522,12 +652,29 @@ impl ServerSession {
                 None if self.layout.screens(self.machine).is_empty() => {}
                 None => {
                     let back = self.local;
-                    self.leave(back, None, &mut out);
+                    self.leave(back, None, FocusCause::Layout, &mut out);
                 }
             }
         }
         self.settle(&mut out);
         out
+    }
+
+    /// Where the cursor reappears on this machine: where it was if a screen is still there,
+    /// the centre of the first one otherwise.
+    fn local_return_point(&self) -> Point {
+        let screens = self.layout.screens(self.machine);
+        match screens.first() {
+            Some(_) if screens.iter().any(|s| s.rect.contains(self.local)) => self.local,
+            Some(first) => {
+                let r = first.rect;
+                Point::new(
+                    f64::from(r.x) + f64::from(r.width) / 2.0,
+                    f64::from(r.y) + f64::from(r.height) / 2.0,
+                )
+            }
+            None => self.local,
+        }
     }
 
     /// Starts a session: if this machine has nothing visible, the focus goes to the other one.
@@ -558,7 +705,7 @@ impl ServerSession {
             f64::from(r.y) + f64::from(r.height) / 2.0,
         );
         tracing::info!("no screen of this machine is visible: the cursor goes to the other one");
-        self.enter(center, None, out);
+        self.enter(center, None, FocusCause::Settle, out);
         self.settled = true;
     }
 
@@ -572,7 +719,7 @@ impl ServerSession {
         if self.is_remote() {
             tracing::warn!("the capture refused the input: the cursor stays on this machine");
             let back = self.local;
-            self.leave(back, None, &mut out);
+            self.leave(back, None, FocusCause::GrabRefused, &mut out);
         }
         out
     }
@@ -583,6 +730,7 @@ impl ServerSession {
         if !self.is_remote() {
             return Vec::new();
         }
+        self.transition(false, FocusCause::LinkLost, None);
         self.focus = Focus::Local;
         self.settled = false;
         self.pending = Pending::default();
@@ -1367,5 +1515,195 @@ mod tests {
             dy_v120: 0,
         };
         assert_eq!(merge_scroll(Some(big), big), Some(big));
+    }
+
+    fn press(s: &mut ServerSession, id: u16) -> Vec<ServerOutput> {
+        s.handle(key(id, KeyState::Pressed))
+    }
+
+    fn forwarded(out: &[ServerOutput], id: u16) -> bool {
+        out.iter().any(|o| {
+            matches!(o, ServerOutput::Stream(StreamMsg::Key { usage, .. })
+                if *usage == HidUsage::key(id))
+        })
+    }
+
+    /// T-385: Ctrl+Alt+Esc with the focus on the other machine brings it back and does not
+    /// reach the client.
+    #[test]
+    fn the_emergency_shortcut_returns_the_focus_and_is_not_forwarded() {
+        let mut s = session();
+        cross(&mut s);
+        let frozen = s.local_cursor();
+        press(&mut s, 0xE0);
+        press(&mut s, 0xE2);
+        let out = press(&mut s, 0x29);
+        assert!(!s.is_remote());
+        assert!(!forwarded(&out, 0x29));
+        assert!(out.contains(&ServerOutput::Stream(StreamMsg::Leave)));
+        assert!(out.contains(&ServerOutput::Grab(false)));
+        assert!(out.contains(&ServerOutput::Warp(frozen)));
+        let last = s.take_transitions().pop().unwrap();
+        assert_eq!(last.cause, FocusCause::Emergency);
+        assert!(!last.entered);
+    }
+
+    #[test]
+    fn the_emergency_shortcut_accepts_either_side_of_ctrl_and_alt() {
+        let mut s = session();
+        cross(&mut s);
+        press(&mut s, 0xE4);
+        press(&mut s, 0xE6);
+        press(&mut s, 0x29);
+        assert!(!s.is_remote());
+    }
+
+    /// Without both modifiers it is an ordinary Esc: it goes to the client.
+    #[test]
+    fn esc_alone_or_with_one_modifier_is_forwarded() {
+        let mut s = session();
+        cross(&mut s);
+        assert!(forwarded(&press(&mut s, 0x29), 0x29));
+        press(&mut s, 0xE0);
+        assert!(forwarded(&press(&mut s, 0x29), 0x29));
+        assert!(s.is_remote());
+    }
+
+    /// With the focus here the shortcut is not ours: the system gets it.
+    #[test]
+    fn the_emergency_shortcut_does_nothing_while_the_focus_is_local() {
+        let mut s = session();
+        press(&mut s, 0xE0);
+        press(&mut s, 0xE2);
+        assert!(press(&mut s, 0x29).is_empty());
+        assert!(s.take_transitions().is_empty());
+    }
+
+    #[test]
+    fn the_emergency_shortcut_works_with_the_lock_on() {
+        let mut s = session();
+        s.set_locked(false);
+        cross(&mut s);
+        s.set_locked(true);
+        press(&mut s, 0xE0);
+        press(&mut s, 0xE2);
+        press(&mut s, 0x29);
+        assert!(!s.is_remote());
+        assert!(!s.is_locked(), "the way out also lifts the lock");
+    }
+
+    /// The case of the incident: no local screens (scene or false data), the focus stays
+    /// remote with no edge to come back. The shortcut still lets go of the grab.
+    #[test]
+    fn the_emergency_shortcut_works_without_local_screens() {
+        let mut s = ServerSession::new(Machine::B, layout_mac_only(), Point::new(9.0, 9.0), 4);
+        s.start();
+        assert!(s.is_remote());
+        assert!(s.set_layout(layout_none()).is_empty());
+        assert!(s.is_remote(), "without the shortcut it would stay there");
+        press(&mut s, 0xE0);
+        press(&mut s, 0xE2);
+        let out = press(&mut s, 0x29);
+        assert!(!s.is_remote());
+        assert!(out.contains(&ServerOutput::Grab(false)));
+        assert!(out.contains(&ServerOutput::Warp(Point::new(9.0, 9.0))));
+    }
+
+    /// The cursor goes back to the centre of the first local screen if the last point is
+    /// no longer inside any.
+    #[test]
+    fn the_emergency_return_lands_on_a_local_screen() {
+        let mut s = ServerSession::new(
+            Machine::B,
+            layout_pc_two_mac(),
+            Point::new(3000.0, 300.0),
+            4,
+        );
+        s.set_layout(layout_pc_two_mac());
+        s.handle(InputEvent::MotionAbsolute {
+            x: edge_pc(),
+            y: 720.0,
+        });
+        s.handle(rel(5.0, 0.0));
+        assert!(s.is_remote());
+        // The screen the cursor was on leaves while it is away.
+        s.set_layout(layout_pc_mac());
+        s.local = Point::new(-500.0, 300.0);
+        press(&mut s, 0xE0);
+        press(&mut s, 0xE2);
+        let out = press(&mut s, 0x29);
+        assert!(out.contains(&ServerOutput::Warp(Point::new(1720.0, 720.0))));
+    }
+
+    /// T-385: a client that is a new process cannot keep the focus the old one had.
+    #[test]
+    fn a_restarted_peer_gets_the_focus_back() {
+        let mut s = session();
+        assert!(s.peer_restarted().is_empty(), "nothing to undo");
+        cross(&mut s);
+        s.take_transitions();
+        let out = s.peer_restarted();
+        assert!(!s.is_remote());
+        assert!(out.contains(&ServerOutput::Stream(StreamMsg::Leave)));
+        assert!(out.contains(&ServerOutput::Grab(false)));
+        assert_eq!(s.take_transitions()[0].cause, FocusCause::PeerRestart);
+        assert!(s.peer_restarted().is_empty());
+    }
+
+    /// T-385: every focus change is recorded with its cause, the edge and the screens that
+    /// each side had.
+    #[test]
+    fn each_focus_change_is_recorded_with_cause_edge_and_screens() {
+        let mut s = session();
+        cross(&mut s);
+        let t = s.take_transitions();
+        assert_eq!(
+            t,
+            vec![FocusTransition {
+                entered: true,
+                cause: FocusCause::Edge,
+                edge: Some(Side::Right),
+                local_screens: 1,
+                remote_screens: 1,
+            }]
+        );
+        s.handle(InputEvent::MotionRelative {
+            dx: -10_000.0,
+            dy: 0.0,
+        });
+        let back = s.take_transitions();
+        assert_eq!(back.len(), 1);
+        assert!(!back[0].entered);
+        assert_eq!(back[0].cause, FocusCause::Edge);
+        assert!(
+            s.take_transitions().is_empty(),
+            "each one is collected once"
+        );
+    }
+
+    #[test]
+    fn the_other_causes_are_recorded_too() {
+        let mut s = ServerSession::new(Machine::B, layout_mac_only(), Point::new(9.0, 9.0), 4);
+        s.start();
+        let t = s.take_transitions();
+        assert_eq!(t[0].cause, FocusCause::Settle);
+        assert_eq!((t[0].local_screens, t[0].remote_screens), (0, 1));
+        s.grab_refused();
+        assert_eq!(s.take_transitions()[0].cause, FocusCause::GrabRefused);
+
+        let mut s = session();
+        cross(&mut s);
+        s.set_layout(layout_pc_only());
+        let t = s.take_transitions();
+        assert_eq!(t.last().unwrap().cause, FocusCause::Layout);
+
+        let mut s = session();
+        cross(&mut s);
+        s.link_lost();
+        assert_eq!(
+            s.take_transitions().last().unwrap().cause,
+            FocusCause::LinkLost
+        );
+        assert_eq!(FocusCause::PeerRestart.as_str(), "peer_restart");
     }
 }

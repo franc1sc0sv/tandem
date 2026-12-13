@@ -18,7 +18,7 @@ use tandem_input::event::KeyState;
 use tandem_input::geometry::{Arrangement, Layout, LayoutOptions, Point, Rect, Screen, Side};
 use tandem_input::session::fake::{CaptureCall, FakeCapture, FakeInjector};
 use tandem_input::session::{
-    Captured, ClientDriver, ClientSession, Datagram, MotionDatagram, Path, ServerDriver,
+    Captured, ClientDriver, ClientSession, Datagram, MotionDatagram, Path, Paths, ServerDriver,
     ServerSession, SessionConfig, SessionEnd,
 };
 use tandem_input::{Button, HidUsage, InputEvent};
@@ -158,6 +158,49 @@ async fn link() -> Link {
     }
 }
 
+/// The client's inbox, shareable so that a client that dies hard leaves the paths for the
+/// process that replaces it (the agent's inbox outlives the driver, T-385).
+#[derive(Clone)]
+struct Shared(Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Path>>>);
+
+impl Paths for Shared {
+    fn next_path(&mut self) -> impl Future<Output = Option<Path>> + Send {
+        let rx = self.0.clone();
+        async move { rx.lock().await.recv().await }
+    }
+}
+
+/// A client driver (the Mac's agent) on the shared inbox: what it injects, its focus, how
+/// to stop it and its task.
+struct Client {
+    injected: watch::Receiver<Vec<InputEvent>>,
+    focus: watch::Receiver<Vec<bool>>,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<(ClientDriver<FakeInjector>, SessionEnd)>,
+}
+
+fn spawn_client(mut inbox: Shared) -> Client {
+    let injector = FakeInjector::new();
+    let injected = injector.events();
+    let focus = injector.focus();
+    let mut client = ClientDriver::new(ClientSession::new(mac_screens()), injector, cfg());
+    let (stop, client_stopped) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let end = client
+            .run_paths(None, &mut inbox, async {
+                let _ = client_stopped.await;
+            })
+            .await;
+        (client, end)
+    });
+    Client {
+        injected,
+        focus,
+        stop,
+        task,
+    }
+}
+
 /// The active link the server's link manager announces: its name and its connection.
 #[derive(Clone)]
 struct Active(&'static str, Connection);
@@ -171,6 +214,9 @@ struct Desk {
     grabs: watch::Receiver<Vec<CaptureCall>>,
     /// The server's session is up: what is captured from then on counts.
     up: watch::Receiver<bool>,
+    /// The focus is on the other machine, as the server sees it.
+    remote: watch::Receiver<bool>,
+    inbox: Shared,
     /// Input streams the client accepted (one per path).
     accepted: Arc<AtomicUsize>,
     stop_server: oneshot::Sender<()>,
@@ -211,7 +257,7 @@ fn desk(links: &[(&'static str, &Link)]) -> Desk {
 fn agents(
     active: Option<watch::Sender<Option<Active>>>,
     active_rx: watch::Receiver<Option<Active>>,
-    mut inbox: mpsc::UnboundedReceiver<Path>,
+    inbox: mpsc::UnboundedReceiver<Path>,
     accepted: Arc<AtomicUsize>,
     mut tasks: Vec<JoinHandle<()>>,
 ) -> Desk {
@@ -240,6 +286,7 @@ fn agents(
     let session = ServerSession::new(Machine::B, layout(), Point::new(3400.0, 720.0), 8);
     let mut server = ServerDriver::new(session, capture, rx, cfg());
     let up = server.active();
+    let remote = server.remote();
     let (stop_server, stopped) = oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         let end = server
@@ -250,20 +297,16 @@ fn agents(
         (server, end)
     });
 
-    let injector = FakeInjector::new();
-    let injected = injector.events();
-    let focus = injector.focus();
-    let mut client = ClientDriver::new(ClientSession::new(mac_screens()), injector, cfg());
-    let (stop_client, client_stopped) = oneshot::channel::<()>();
-    let client = tokio::spawn(async move {
-        let end = client
-            .run_paths(None, &mut inbox, async {
-                let _ = client_stopped.await;
-            })
-            .await;
-        (client, end)
-    });
+    let inbox = Shared(Arc::new(tokio::sync::Mutex::new(inbox)));
+    let Client {
+        injected,
+        focus,
+        stop: stop_client,
+        task: client,
+    } = spawn_client(inbox.clone());
     Desk {
+        inbox,
+        remote,
         active,
         events,
         injected,
@@ -316,6 +359,22 @@ impl Desk {
         // The exact position arrives once the mouse is still.
         tokio::time::sleep(Duration::from_millis(100)).await;
         last_position(&self.injected.borrow()).unwrap()
+    }
+
+    /// The Mac's agent dies and a new one starts: the old driver goes without a goodbye (a
+    /// kill, not a quit), the new one is a process with no memory of the session.
+    fn restart_client(&mut self) {
+        self.client.abort();
+        let Client {
+            injected,
+            focus,
+            stop,
+            task,
+        } = spawn_client(self.inbox.clone());
+        self.injected = injected;
+        self.focus = focus;
+        self.stop_client = stop;
+        self.client = task;
     }
 
     fn running(&self) -> bool {
@@ -718,4 +777,60 @@ async fn the_session_survives_the_managers_dead_link_and_redial() {
     let _ = d.stop_server.send(());
     let _ = within(d.server).await;
     drop(manager);
+}
+
+/// T-385 (the incident: the PC kept the focus on the Mac for 15 minutes): the Mac's agent
+/// restarts while the PC has the focus on it. The new process takes the session over from
+/// the next path and knows nothing of the epoch: the PC takes the focus back, grabs nothing
+/// and the new client ends up released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_client_gets_the_focus_back_on_the_server() {
+    let usb4 = link().await;
+    let wifi = link().await;
+    let mut d = desk(&[("usb4", &usb4), ("wifi", &wifi)]);
+    d.cross_and_hold().await;
+    assert!(*d.remote.borrow());
+
+    // A killed process says nothing: its close never reaches the PC.
+    usb4.relay.set(false);
+    d.restart_client();
+    // The next path (the link manager reconnects) reaches the new process.
+    d.switch("wifi", &wifi).await;
+    within(d.remote.wait_for(|r| !*r)).await.unwrap();
+
+    assert!(
+        d.running(),
+        "the session does not end: only the focus changes (server over: {}, client over: {})",
+        d.server.is_finished(),
+        d.client.is_finished()
+    );
+    let grabs = d.grabs.borrow().clone();
+    assert!(grabs.contains(&CaptureCall::Grab(false)), "{grabs:?}");
+    assert!(
+        matches!(grabs.last(), Some(CaptureCall::Warp(_))),
+        "the cursor is put back on the PC: {grabs:?}"
+    );
+    // The new client was told to leave: whatever it restored is released.
+    within(d.focus.wait_for(|f| f.last() == Some(&false)))
+        .await
+        .unwrap();
+    // And the mouse works here again: nothing travels to the Mac.
+    let before = d.injected.borrow().len();
+    d.send(rel(5.0, 0.0));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(d.injected.borrow().len(), before);
+}
+
+/// The counterpart: a path switch of the same process keeps the focus (T-366), so the answer
+/// "I continue" must not take it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_continues_keeps_the_focus() {
+    let usb4 = link().await;
+    let wifi = link().await;
+    let mut d = desk(&[("usb4", &usb4), ("wifi", &wifi)]);
+    d.cross_and_hold().await;
+    d.switch("wifi", &wifi).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(*d.remote.borrow());
+    assert!(d.running());
 }

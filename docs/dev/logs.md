@@ -36,6 +36,7 @@ One JSON object per line:
 | `agent.start`, `agent.exit` (code, kind, reason), `agent.panic` | Process life; the last two are written durably (synced) before the process ends |
 | `focus.changed` | The keyboard/mouse owner changed: `owner`, `previous`, `epoch`, `peer_epoch`, `cause` (`local_input`, `peer_claim`, `peer_grant`, `peer_state`, `declared`, `link`, `hub`) |
 | `input.session.start` / `.end` (role, reason), `input.session.status` | Input sessions |
+| `input.focus.enter` / `input.focus.leave` | The keyboard/mouse focus went to / came back from the other machine (T-385): `cause` (`edge`, `settle`, `emergency`, `peer_restart`, `link_lost`, `grab_refused`, `layout`), `edge`, `local_screens`, `remote_screens`. Emergency exit: Ctrl+Alt+Esc |
 | `input.grab`, `input.cursor.warp` (macOS), `input.cursor.force` (Windows: force/repair/nudge/gave_up), `input.hooks.reinstall` (Windows), `input.lock`, `input.problem`, `hub.changed` | Capture and cursor |
 | `link.up`, `link.suspect`, `link.recovered`, `link.dead`, `link.active`, `stall.local_ping` | Link manager |
 | `peer.status`, `peer.power`, `peer.lost`, `peer.back` | The other machine |

@@ -27,7 +27,7 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 use super::client::PathError;
 use super::cursor::{CursorFeed, CursorTap, sleep_until_opt};
 use super::latency::{Beats, Captured, Histogram, now_us};
-use super::msg::{Attach, Datagram, MotionDatagram, StreamMsg};
+use super::msg::{Attach, Datagram, Joined, MotionDatagram, StreamMsg};
 use super::path::{NoPaths, Path, Paths};
 use super::replay::Outbox;
 use super::{Capture, ClientSession, Injector, ServerOutput, ServerSession, SessionConfig};
@@ -299,6 +299,7 @@ impl<C: Capture> ServerDriver<C> {
         for out in self.session.link_lost() {
             let _ = apply_local(&mut self.capture, out);
         }
+        journal_focus(&mut self.session);
         self.publish();
         tracing::info!("input session (with the keyboard) ended: {end}");
         tandem_journal::record(
@@ -446,6 +447,16 @@ impl<C: Capture> ServerDriver<C> {
                         match msg {
                             StreamMsg::Heartbeat(b) => beats.incoming(b, now_us()),
                             StreamMsg::Ack(n) => wire.outbox.ack(n),
+                            StreamMsg::Joined(j) if wire.restarted(&j) => {
+                                tracing::warn!(
+                                    epoch = j.epoch,
+                                    "the client of the input session is a new process"
+                                );
+                                let outs = session.peer_restarted();
+                                apply(session, capture, wire, outs).await;
+                                sync(session);
+                                publish_cursor(cursor, session);
+                            }
                             // The client ended on purpose (its role changed, the agent quits).
                             StreamMsg::Bye => return TransportError::ControlClosed.into(),
                             StreamMsg::Latency(l) => {
@@ -589,6 +600,13 @@ impl Wire {
         self.retired = self.path.replace(path);
         self.lost = None;
         Ok(())
+    }
+
+    /// The client's answer to the `Attach` of the current path says that it starts over on a
+    /// session already in progress: it is not the process that held the focus. Answers to
+    /// older paths and the first path (the session just began) do not count.
+    fn restarted(&self, j: &Joined) -> bool {
+        !j.continued && j.session == self.id && j.epoch > 0 && j.epoch + 1 == self.epoch
     }
 
     /// The current path failed: the session waits for another one.
@@ -753,6 +771,28 @@ async fn apply<C: Capture>(
         } else {
             Vec::new()
         };
+    }
+    journal_focus(session);
+}
+
+/// Writes the focus changes to the audit journal (T-385): `tandem logs --event input.focus`
+/// shows them. Without this a cursor stuck on the other machine left no trace.
+fn journal_focus(session: &mut ServerSession) {
+    for t in session.take_transitions() {
+        let event = if t.entered {
+            "input.focus.enter"
+        } else {
+            "input.focus.leave"
+        };
+        tandem_journal::record(
+            event,
+            tandem_journal::json!({
+                "cause": t.cause.as_str(),
+                "edge": t.edge.map(|e| format!("{e:?}").to_lowercase()),
+                "local_screens": t.local_screens,
+                "remote_screens": t.remote_screens,
+            }),
+        );
     }
 }
 
@@ -1053,6 +1093,7 @@ impl<I: Injector> ClientDriver<I> {
                         if let StreamMsg::Heartbeat(b) = msg {
                             beats.incoming(b, now_us());
                         }
+                        let attach = matches!(msg, StreamMsg::Attach(_));
                         match session.on_message(msg) {
                             Ok(events) => {
                                 let injected = !events.is_empty();
@@ -1064,6 +1105,11 @@ impl<I: Injector> ClientDriver<I> {
                                 client_cursor(cursor, session);
                             }
                             Err(e) => wire.lose(e.into()),
+                        }
+                        // The server learns whether this is the session it knows or a new
+                        // process: with the focus on this machine, a new one cannot keep it.
+                        if attach && let Some(j) = session.take_joined() {
+                            wire.send(&StreamMsg::Joined(j)).await;
                         }
                         // Confirmed often enough that the server keeps little.
                         if session.received().saturating_sub(acked) >= ACK_EVERY {
