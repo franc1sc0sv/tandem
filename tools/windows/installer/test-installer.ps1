@@ -135,8 +135,11 @@ Write-Host '== update with a tandem mcp holding tandem.exe (T-383)'
 $decoyDir = Join-Path $env:RUNNER_TEMP 'tandem-decoy'
 if (-not $env:RUNNER_TEMP) { $decoyDir = Join-Path ([IO.Path]::GetTempPath()) 'tandem-decoy' }
 New-Item -ItemType Directory -Force -Path $decoyDir | Out-Null
-Copy-Item -Force $cli (Join-Path $decoyDir 'tandem.exe')
-$psi = [Diagnostics.ProcessStartInfo]::new((Join-Path $decoyDir 'tandem.exe'), 'mcp')
+# Not a copy of our CLI: `tandem mcp` exits by itself when the installer stops the agent, which
+# would look like the installer killed it. Any long-running program named tandem.exe will do.
+Copy-Item -Force (Join-Path $env:SystemRoot 'System32\PING.EXE') (Join-Path $decoyDir 'tandem.exe')
+$psi = [Diagnostics.ProcessStartInfo]::new((Join-Path $decoyDir 'tandem.exe'), '-n 600 127.0.0.1')
+$psi.RedirectStandardOutput = $true
 $psi.RedirectStandardInput = $true; $psi.UseShellExecute = $false
 $decoy = [Diagnostics.Process]::Start($psi)
 $psi2 = [Diagnostics.ProcessStartInfo]::new($cli, 'mcp')
