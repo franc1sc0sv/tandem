@@ -42,7 +42,7 @@ pub use client::{ClientSession, PathError};
 pub use cursor::{Crossing, CursorEvent, CursorFeed, CursorGate, CursorTap};
 pub use follow::{Follow, FollowConfig};
 pub use latency::Captured;
-pub use msg::{Attach, Datagram, MotionDatagram, RemoteState, StreamMsg};
+pub use msg::{Attach, Datagram, Joined, MotionDatagram, RemoteState, StreamMsg};
 pub use path::{NoPaths, Path, Paths};
 pub use quic::{ClientDriver, ServerDriver, SessionEnd};
 pub use server::{ServerOutput, ServerSession};

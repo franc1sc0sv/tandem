@@ -238,6 +238,16 @@ mod tests {
         assert!(journal(dir.path(), &q).lines.is_empty());
     }
 
+    /// T-385: `tandem logs --event input.focus` shows the focus entries and exits.
+    #[test]
+    fn the_input_focus_prefix_matches_enter_and_leave() {
+        let wanted = vec!["input.focus".to_string()];
+        assert!(matches(&wanted, "input.focus.enter"));
+        assert!(matches(&wanted, "input.focus.leave"));
+        assert!(!matches(&wanted, "input.session.start"));
+        assert!(!matches(&wanted, "input.focused"));
+    }
+
     #[test]
     fn tail_keeps_the_last_matches() {
         let dir = setup();

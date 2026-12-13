@@ -5,7 +5,7 @@
 //! release it all when the cursor leaves, when the link drops or changes, or on silence
 //! from the server; otherwise a key would be left stuck. It does no I/O.
 
-use super::msg::{Attach, MotionDatagram, StreamMsg};
+use super::msg::{Attach, Joined, MotionDatagram, StreamMsg};
 use super::replay::{Inbox, Resume};
 use crate::event::{Change, InputEvent, KeyState, ModifierKey, Pressed};
 use crate::geometry::{Point, Screen};
@@ -26,6 +26,8 @@ pub struct ClientSession {
     /// The session it follows and the epoch of its current path (T-366).
     attached: Option<(u64, u32)>,
     inbox: Inbox,
+    /// What it answers to the server about the last [`Attach`] ([`Self::take_joined`]).
+    joined: Option<Joined>,
 }
 
 /// A stream the client cannot use.
@@ -47,7 +49,14 @@ impl ClientSession {
             pressed: Pressed::new(),
             attached: None,
             inbox: Inbox::default(),
+            joined: None,
         }
+    }
+
+    /// The answer to the last [`Attach`] that was accepted, once: the driver sends it to the
+    /// server so it knows whether this client continues the session or is a new one.
+    pub fn take_joined(&mut self) -> Option<Joined> {
+        self.joined.take()
     }
 
     /// The session it follows, if any.
@@ -93,6 +102,11 @@ impl ClientSession {
         let same = self.attached.is_some_and(|(s, _)| s == a.session);
         let resume = self.inbox.attach(&a, same);
         self.attached = Some((a.session, a.epoch));
+        self.joined = Some(Joined {
+            session: a.session,
+            epoch: a.epoch,
+            continued: resume == Resume::Continue,
+        });
         let mut out = Vec::new();
         if resume == Resume::Restart {
             out.extend(self.release());
@@ -185,6 +199,7 @@ impl ClientSession {
             | StreamMsg::Latency(_)
             | StreamMsg::Attach(_)
             | StreamMsg::Ack(_)
+            | StreamMsg::Joined(_)
             | StreamMsg::Bye => {}
         }
         out
@@ -655,6 +670,40 @@ mod tests {
         );
         assert_eq!(c.received(), 3);
         assert_eq!(c.attached(), Some(9));
+    }
+
+    /// T-385: the answer to each `Attach` says whether the client continues the session or
+    /// starts over, and is given once.
+    #[test]
+    fn the_answer_to_an_attach_says_whether_it_continues_or_starts_over() {
+        let mut c = client();
+        // A process that holds nothing: it starts over, even on a path of a session in progress.
+        c.on_message(attach(9, 3, 0, 4)).unwrap();
+        assert_eq!(
+            c.take_joined(),
+            Some(Joined {
+                session: 9,
+                epoch: 3,
+                continued: false
+            })
+        );
+        assert_eq!(c.take_joined(), None, "once");
+        // The same session on its next path: it continues.
+        c.on_message(enter(0, 3500.0)).unwrap();
+        c.new_path();
+        c.on_message(attach(9, 4, 0, 5)).unwrap();
+        assert_eq!(
+            c.take_joined(),
+            Some(Joined {
+                session: 9,
+                epoch: 4,
+                continued: true
+            })
+        );
+        // A refused (stale) path says nothing.
+        c.new_path();
+        assert_eq!(c.on_message(attach(9, 1, 0, 0)), Err(PathError::Stale));
+        assert_eq!(c.take_joined(), None);
     }
 
     #[test]

@@ -67,6 +67,10 @@ pub enum StreamMsg {
     /// From the server: it ends the session on purpose (the role or the link went away for
     /// good). The client releases everything without waiting for another path.
     Bye,
+    /// From the client, answering an [`Attach`] (T-385): whether it continues the session it
+    /// held or starts over. A client that starts over on a session the server believes in
+    /// progress is a new process: the server takes the focus back.
+    Joined(Joined),
 }
 
 impl StreamMsg {
@@ -98,6 +102,16 @@ pub struct Attach {
     /// Where the focus is now, for a client that no longer has the session (it gave up
     /// waiting): it starts over from this instead of replaying.
     pub remote: Option<RemoteState>,
+}
+
+/// The client's answer to an [`Attach`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Joined {
+    pub session: u64,
+    pub epoch: u32,
+    /// `true`: it is the session it already held and it continues it; `false`: it starts
+    /// over (a new process, another session or a gap it could not fill).
+    pub continued: bool,
 }
 
 /// The cursor on the client, as the server sees it.
@@ -204,6 +218,11 @@ mod tests {
             }),
             StreamMsg::Ack(42),
             StreamMsg::Bye,
+            StreamMsg::Joined(Joined {
+                session: u64::MAX,
+                epoch: 2,
+                continued: false,
+            }),
         ];
         for m in msgs {
             let bytes = tandem_proto::encode(&m).unwrap();
