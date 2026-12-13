@@ -9,7 +9,9 @@
 //!   administrators only, at high integrity: an unelevated process of the user (whose
 //!   administrators group is deny-only) cannot open it;
 //! - the agent opens it at identification level (the server cannot impersonate it) and
-//!   refuses to talk unless the server process runs as LocalSystem.
+//!   refuses to talk unless the server process runs as LocalSystem. An unelevated agent cannot
+//!   read a SYSTEM token (the user-input and hidden-screens pipes, open to medium integrity),
+//!   so then the pipe's owner must be LocalSystem or the administrators group (T-384).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -23,9 +25,13 @@ use windows::Win32::Foundation::{
     HLOCAL, LocalFree,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+    SE_KERNEL_OBJECT,
 };
-use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY};
+use windows::Win32::Security::{
+    IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    TOKEN_QUERY, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+};
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
     SECURITY_SQOS_PRESENT,
@@ -205,6 +211,17 @@ impl HelperConnector for PipeConnector {
 
 /// The pipe's server process runs as LocalSystem.
 pub(super) fn server_is_system(file: &File) -> io::Result<bool> {
+    match server_token_is_system(file) {
+        // An unelevated agent cannot open a SYSTEM process's token (T-384): the pipe's owner
+        // says who created it instead.
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) => {
+            pipe_owner_is_system(file)
+        }
+        other => other,
+    }
+}
+
+fn server_token_is_system(file: &File) -> io::Result<bool> {
     let mut pid = 0u32;
     // SAFETY: the handle is the client end of a pipe, live while `file` is.
     unsafe { GetNamedPipeServerProcessId(HANDLE(file.as_raw_handle()), &mut pid) }
@@ -219,8 +236,78 @@ pub(super) fn server_is_system(file: &File) -> io::Result<bool> {
     token_is_system(&Owned(token))
 }
 
+/// Whether the pipe's owner is LocalSystem or the administrators group. An unelevated process
+/// can only make itself (or a group it may own) the owner, and its administrators group is
+/// deny-only, so a squatter at medium integrity cannot pass. A pipe created by the helper
+/// (SYSTEM) has one of the two as the token's default owner.
+fn pipe_owner_is_system(file: &File) -> io::Result<bool> {
+    let mut owner = PSID::default();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: live pipe handle opened with read access (READ_CONTROL); the output pointers are
+    // local and `sd` is freed with LocalFree below, as the function requires.
+    let err = unsafe {
+        GetSecurityInfo(
+            HANDLE(file.as_raw_handle()),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut sd),
+        )
+    };
+    if err.is_err() {
+        return Err(io::Error::from_raw_os_error(err.0 as i32));
+    }
+    // SAFETY: `owner` points inside `sd`, alive until LocalFree.
+    let ok = unsafe {
+        IsWellKnownSid(owner, WinLocalSystemSid).as_bool()
+            || IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool()
+    };
+    // SAFETY: `sd` was allocated by GetSecurityInfo and is not used after this.
+    unsafe { LocalFree(Some(HLOCAL(sd.0))) };
+    Ok(ok)
+}
+
 /// The helper's pipe, created by the current process (a test that plays squatter).
 #[cfg(test)]
 pub(super) fn squat_for_tests(name: &str) -> io::Result<Owned> {
     create_pipe(name, &Descriptor::from_sddl(HELPER_SDDL)?)
+}
+
+/// Run on the Windows CI (T-384): the owner check an unelevated agent falls back to.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owned_pipe(tag: &str, sddl: &str) -> Option<(Owned, File)> {
+        let name = format!(r"\\.\pipe\tandem-owner-test-{tag}-{}", std::process::id());
+        let server = create_pipe(&name, &Descriptor::from_sddl(sddl).ok()?).ok()?;
+        let client = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&name)
+            .unwrap();
+        Some((server, client))
+    }
+
+    #[test]
+    fn a_pipe_owned_by_the_user_is_not_the_helpers() {
+        let sid = crate::ipc::windows::current_user_sid().unwrap();
+        let (_server, client) = owned_pipe("user", &format!("O:{sid}D:P(A;;GA;;;{sid})"))
+            .expect("a process can always make itself the owner");
+        assert!(!pipe_owner_is_system(&client).unwrap());
+    }
+
+    #[test]
+    fn a_pipe_owned_by_the_administrators_passes() {
+        let sid = crate::ipc::windows::current_user_sid().unwrap();
+        // Only an elevated process may set that owner; without elevation there is nothing to test.
+        let Some((_server, client)) = owned_pipe("admins", &format!("O:BAD:P(A;;GA;;;{sid})"))
+        else {
+            return;
+        };
+        assert!(pipe_owner_is_system(&client).unwrap());
+    }
 }

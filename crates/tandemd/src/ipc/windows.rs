@@ -130,7 +130,7 @@ fn user_only_descriptor() -> io::Result<Vec<u64>> {
 }
 
 /// The process user's SID, as text (`S-1-5-21-...`).
-fn current_user_sid() -> io::Result<String> {
+pub(crate) fn current_user_sid() -> io::Result<String> {
     let mut token = HANDLE::default();
     // SAFETY: the current process pseudo-handle is always valid; `token` is local.
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }?;
