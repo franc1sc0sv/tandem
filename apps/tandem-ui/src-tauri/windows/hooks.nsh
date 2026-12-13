@@ -25,8 +25,10 @@
   ; tandem.exe (CLI and MCP server, T-383): an AI session keeps `tandem mcp` alive and it locks the
   ; file, so the update left an old tandem.exe next to a new agent. It is not killed by name (a
   ; `tandem.exe` from another folder is not ours): only those whose path is inside $INSTDIR.
+  ; The path comes from Win32_Process: NSIS is 32-bit, so its powershell.exe is too, and from there
+  ; Get-Process cannot read the path of a 64-bit process (it comes back empty).
   System::Call 'kernel32::SetEnvironmentVariable(t "TANDEM_INSTDIR", t "$INSTDIR")i.r0'
-  nsExec::ExecToLog `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d=$$env:TANDEM_INSTDIR.TrimEnd('\')+'\'; Get-Process -Name tandem -ErrorAction SilentlyContinue | Where-Object { $$_.Path -and $$_.Path.StartsWith($$d,[StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue; exit 0"`
+  nsExec::ExecToLog `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d=$$env:TANDEM_INSTDIR.TrimEnd('\')+'\'; Get-CimInstance Win32_Process | Where-Object { $$_.Name -eq 'tandem.exe' -and $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$d,[StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }; exit 0"`
   Pop $R0
   Sleep 500
 !macroend
@@ -38,7 +40,7 @@
 ; failure it names the processes that still run from there.
 !macro TANDEM_WAIT_UNLOCK
   System::Call 'kernel32::SetEnvironmentVariable(t "TANDEM_INSTDIR", t "$INSTDIR")i.r0'
-  nsExec::ExecToStack `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d=$$env:TANDEM_INSTDIR; $$pre=$$d.TrimEnd('\')+'\'; $$end=(Get-Date).AddSeconds(20); do { $$ours=@(Get-Process -ErrorAction SilentlyContinue | Where-Object { $$_.Path -and $$_.Name -ne 'uninstall' -and $$_.Path.StartsWith($$pre,[StringComparison]::OrdinalIgnoreCase) }); $$ours | Stop-Process -Force -ErrorAction SilentlyContinue; $$bad=@(); foreach($$n in 'tandem.exe','tandemd.exe','tandemw.exe','tandem-ui.exe'){ $$p=Join-Path $$d $$n; if(Test-Path -LiteralPath $$p){ try{ $$f=[IO.File]::Open($$p,'Open','ReadWrite','None'); $$f.Dispose() }catch{ $$bad+=$$n } } }; if($$bad.Count -eq 0){ exit 0 }; Start-Sleep -Milliseconds 500 } while((Get-Date) -lt $$end); Write-Output ('locked: '+($$bad -join ', ')+'; running: '+(($$ours | ForEach-Object { $$_.Name+' '+$$_.Id }) -join ', ')); exit 1"`
+  nsExec::ExecToStack `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d=$$env:TANDEM_INSTDIR; $$pre=$$d.TrimEnd('\')+'\'; $$end=(Get-Date).AddSeconds(20); do { $$ours=@(Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.Name -ne 'uninstall.exe' -and $$_.ExecutablePath.StartsWith($$pre,[StringComparison]::OrdinalIgnoreCase) }); $$ours | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }; $$bad=@(); foreach($$n in 'tandem.exe','tandemd.exe','tandemw.exe','tandem-ui.exe'){ $$p=Join-Path $$d $$n; if(Test-Path -LiteralPath $$p){ try{ $$f=[IO.File]::Open($$p,'Open','ReadWrite','None'); $$f.Dispose() }catch{ $$bad+=$$n } } }; if($$bad.Count -eq 0){ exit 0 }; Start-Sleep -Milliseconds 500 } while((Get-Date) -lt $$end); Write-Output ('locked: '+($$bad -join ', ')+'; running: '+(($$ours | ForEach-Object { $$_.Name+' '+$$_.ProcessId }) -join ', ')); exit 1"`
   Pop $R0
   Pop $R1
   ${If} $R0 != 0
