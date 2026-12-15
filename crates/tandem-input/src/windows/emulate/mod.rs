@@ -498,6 +498,12 @@ impl<S: InputSink> Emulator<S> {
             InputEvent::Modifiers(target) => return self.sync_modifiers(target),
         };
         self.send(&inputs)?;
+        if matches!(event, InputEvent::Key { .. }) {
+            // With "hide pointer while typing" Windows hides the cursor on a key and only
+            // mouse input brings it back; `SetCursorPos` does not count (T-386). The next
+            // move goes as input so the cursor shows at once, not on the next keepalive.
+            self.sent_input_at = None;
+        }
         self.pressed.record(event);
         Ok(())
     }

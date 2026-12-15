@@ -850,6 +850,37 @@ fn plain_movement_goes_with_set_cursor_pos_and_one_as_input_now_and_then() {
     assert_eq!(moves(&e), 2);
 }
 
+/// Windows hides the cursor while typing ("hide pointer while typing") and only mouse input
+/// shows it again: the first move after a key goes as input, not with `SetCursorPos` (T-386).
+#[test]
+fn the_first_move_after_a_key_goes_as_input() {
+    let mut e = emu(single(1920, 1080), (10, 10));
+    e.sink_mut().can_set_pos = true;
+    e.emulate(&InputEvent::MotionAbsolute { x: 50.0, y: 50.0 })
+        .unwrap();
+    e.emulate(&InputEvent::MotionAbsolute { x: 51.0, y: 50.0 })
+        .unwrap();
+    assert_eq!(moves(&e), 1);
+    e.emulate(&InputEvent::Key {
+        usage: HidUsage::key(0x04),
+        state: KeyState::Pressed,
+    })
+    .unwrap();
+    e.emulate(&InputEvent::Key {
+        usage: HidUsage::key(0x04),
+        state: KeyState::Released,
+    })
+    .unwrap();
+    e.emulate(&InputEvent::MotionAbsolute { x: 52.0, y: 50.0 })
+        .unwrap();
+    assert_eq!(moves(&e), 2);
+    // Then plain movement goes back to `SetCursorPos`.
+    e.emulate(&InputEvent::MotionAbsolute { x: 53.0, y: 50.0 })
+        .unwrap();
+    assert_eq!(moves(&e), 2);
+    assert_eq!(e.sink().set_pos.last(), Some(&(53, 50)));
+}
+
 /// A drag goes as input, so the app under the cursor gets it as such.
 #[test]
 fn with_a_button_held_the_movement_goes_as_input() {
