@@ -9,7 +9,7 @@
 
 | | |
 |---|---|
-| Tasks | **226 done of 231** (`T-001`…`T-385`; open ones below) |
+| Tasks | **227 done of 232** (`T-001`…`T-386`; open ones below) |
 | Tests | **1832 Rust + 803 UI (vitest)**, 0 failures, 11 ignored (`#[ignore = "hardware"]` and latency benches) |
 | Quality | `fmt`, `clippy -D warnings`, `svelte-check` and `pnpm build` with no warnings |
 | CI per PR | Linux · Windows · macOS · UI x3 · coverage · `.dmg` · Windows installer |

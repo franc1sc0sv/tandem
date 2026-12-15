@@ -162,9 +162,87 @@ pub fn module_state_with(status: SecureStatus, blocked: Option<&uipi::Blocked>) 
     ModuleState::Unavailable { reason }
 }
 
+/// The longest wait between two attempts of [`retry_until_ok`].
+pub const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Wait before attempt `n + 1` (1, 2, 4, 8, 16 s, then every [`RETRY_MAX`]).
+pub fn retry_delay(failures: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(1u64 << failures.saturating_sub(1).min(5)).min(RETRY_MAX)
+}
+
+/// Repeats `attempt` until it works (T-386). The helper starts with the console session, often
+/// before the user's sign-in has a token (`WTSQueryUserToken`: `ERROR_NO_TOKEN`); a pipe that
+/// gave up on the first refusal stayed missing until the next reboot of the service, and with
+/// it the input over elevated windows. Logs the first failure and the recovery, not each try.
+pub fn retry_until_ok<T, E: std::fmt::Display>(
+    what: &str,
+    mut attempt: impl FnMut() -> Result<T, E>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> T {
+    let mut failures = 0u32;
+    loop {
+        match attempt() {
+            Ok(v) => {
+                if failures > 0 {
+                    tracing::info!(what, failures, "available after retrying");
+                }
+                return v;
+            }
+            Err(e) => {
+                failures = failures.saturating_add(1);
+                if failures == 1 {
+                    tracing::warn!(what, error = %e, "not available yet; retrying");
+                }
+                sleep(retry_delay(failures));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_waits_longer_each_time_up_to_the_limit() {
+        use std::time::Duration;
+        let waits: Vec<_> = (1..=8).map(retry_delay).collect();
+        assert_eq!(
+            waits,
+            [1, 2, 4, 8, 16, 30, 30, 30]
+                .map(Duration::from_secs)
+                .to_vec()
+        );
+        assert_eq!(retry_delay(u32::MAX), RETRY_MAX);
+    }
+
+    #[test]
+    fn retry_keeps_trying_until_the_token_exists() {
+        let mut tries = 0;
+        let mut slept = Vec::new();
+        let sid = retry_until_ok(
+            "user sid",
+            || {
+                tries += 1;
+                if tries < 4 {
+                    Err("no token")
+                } else {
+                    Ok("S-1-5-21")
+                }
+            },
+            |d| slept.push(d.as_secs()),
+        );
+        assert_eq!(sid, "S-1-5-21");
+        assert_eq!(tries, 4);
+        assert_eq!(slept, [1, 2, 4]);
+    }
+
+    #[test]
+    fn retry_does_not_wait_when_it_works_at_once() {
+        let mut slept = 0;
+        let v: u32 = retry_until_ok("x", || Ok::<_, String>(7), |_| slept += 1);
+        assert_eq!((v, slept), (7, 0));
+    }
 
     #[test]
     fn pipe_names_are_per_session() {

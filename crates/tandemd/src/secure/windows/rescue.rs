@@ -160,7 +160,11 @@ pub(super) fn client_session(pipe: &Owned) -> io::Result<u32> {
 }
 
 fn serve_hidden(session: u32, server: &HiddenServer) -> io::Result<()> {
-    let sid = session_user_sid(session)?;
+    let sid = crate::secure::retry_until_ok(
+        "the session user for the hidden-screens pipe",
+        || session_user_sid(session),
+        std::thread::sleep,
+    );
     let sd = Descriptor::from_sddl(&hidden_pipe_sddl(&sid))?;
     let name = hidden_pipe_name(session);
     let pipe = create_pipe(&name, &sd)?;

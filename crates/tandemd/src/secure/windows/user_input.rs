@@ -51,7 +51,11 @@ fn serve(session: u32) -> io::Result<()> {
         .map_err(|e| io::Error::other(e.to_string()))?;
     let mut desktops = WinDesktops::default();
     let mut server = UserInputServer::new(sink, Box::new(move || desktops.input_name()));
-    let sid = session_user_sid(session)?;
+    let sid = crate::secure::retry_until_ok(
+        "the session user for the user input pipe",
+        || session_user_sid(session),
+        std::thread::sleep,
+    );
     let sd = Descriptor::from_sddl(&hidden_pipe_sddl(&sid))?;
     let name = user_pipe_name(session);
     let pipe = create_pipe(&name, &sd)?;
